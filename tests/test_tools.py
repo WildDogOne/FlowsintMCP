@@ -28,6 +28,7 @@ EXPECTED_TOOLS = [
     "add_node",
     "list_node_types",
     "add_relation",
+    "update_node",
     "delete_nodes",
     "delete_relations",
     "get_graph",
@@ -96,6 +97,8 @@ class MockFlowsint:
             return resp({"nds": [{"id": "n1", "nodeLabel": "x", "nodeType": "ip"}], "rls": []})
         if path == "/api/sketches/sk1/relations/add":
             return resp({**body, "id": "e1"})
+        if path == "/api/sketches/sk1/nodes/edit" and method == "PUT":
+            return resp({"status": "node updated", "node": {"id": body["nodeId"]}})
         if path == "/api/sketches/sk1/nodes" and method == "DELETE":
             return resp({"status": "nodes deleted", **body})
         if path == "/api/sketches/sk1/relationships" and method == "DELETE":
@@ -281,6 +284,21 @@ async def test_list_node_types(mock_server):
         assert ip["required_fields"] == ["address"]  # live registry fields
         ticket = next(i for i in types["items"] if i["key"] == "ticket")
         assert ticket["required_fields"] == ["number", "status"]
+
+
+async def test_update_node_merges_updates(mock_server):
+    server, api = mock_server
+    async with Client(server) as client:
+        out = await call(client, "update_node", {
+            "sketch_id": "sk1", "node_id": "n1",
+            "updates": {"nodeColor": "#e5484d", "nodeProperties": {"note": "confirmed 10.12 UTC"}},
+        })
+        assert out == {"status": "node updated", "node": {"id": "n1"}}
+        sent = api.last_body_for("PUT", "/api/sketches/sk1/nodes/edit")
+        assert sent == {"nodeId": "n1", "updates": {"nodeColor": "#e5484d", "nodeProperties": {"note": "confirmed 10.12 UTC"}}}
+
+        with pytest.raises(ToolError, match="must not be empty"):
+            await client.call_tool("update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {}})
 
 
 async def test_delete_investigation_and_sketch_handle_204(mock_server):

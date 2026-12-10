@@ -30,6 +30,7 @@ EXPECTED_TOOLS = {
     "add_node",
     "list_node_types",
     "add_relation",
+    "update_node",
     "delete_nodes",
     "delete_relations",
     "get_graph",

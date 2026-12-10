@@ -1,6 +1,6 @@
 """Builds and runs the Flowsint MCP server.
 
-Thin hand-written tool surface (18 tools) over Flowsint's FastAPI REST API —
+Thin hand-written tool surface (19 tools) over Flowsint's FastAPI REST API —
 deliberately not a 1:1 API copy. Endpoint payloads were verified against the
 upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
 flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
@@ -103,8 +103,9 @@ Investigations and sketches both take their display field as `name`. Node
 types are canonical lowercase registry keys (`ip`, `domain`, … — see
 list_node_types), NOT the PascalCase enricher categories. Node
 ids are Neo4j element ids, only stable for the current graph — re-read
-get_graph after enricher runs. Scan status COMPLETED does not imply enricher
-success — check get_sketch_logs for FAILED events.
+get_graph after enricher runs. Annotate nodes via update_node (`note` with
+evidence/timestamp, `nodeColor`, repaired `nodeProperties`). Scan status
+COMPLETED does not imply enricher success — check get_sketch_logs for FAILED events.
 """
 
 
@@ -443,6 +444,29 @@ def add_relation(
     return _get_client().post(
         f"/api/sketches/{sketch_id}/relations/add",
         json={"source": source_id, "target": target_id, "type": relation_type, "label": label},
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
+def update_node(sketch_id: str, node_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Update fields of an existing node (merge-semantics, not a replace).
+
+    node_id is a Neo4j element id from get_graph/add_node. `updates` is
+    merged into the stored node — typical uses: `note` (evidence + UTC
+    timestamp + verdict), `nodeColor` (hex like "#e5484d"), x/y position,
+    or repairing `nodeProperties`/`nodeType` on nodes that break graph
+    deserialization (upstream-verified: updates={"nodeProperties":
+    {"name": "..."}}). Upstream flattens nested dicts and merges them, so
+    only the keys you send change. When changing `nodeType`, verify with
+    get_graph afterwards — an unknown type writes fine but breaks graph
+    deserialization.
+    """
+    if not updates:
+        raise FlowsintError("updates must not be empty — pass the fields to change.")
+    return _get_client().request(
+        "PUT",
+        f"/api/sketches/{sketch_id}/nodes/edit",
+        json={"nodeId": node_id, "updates": updates},
     )
 
 
