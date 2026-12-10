@@ -3,7 +3,7 @@
 MCP-Server für die OSINT-Plattform [Flowsint](https://github.com/flowsint/flowsint) —
 IOC-Anreicherung (IP → ASN/CIDR/Reverse-DNS, Domain → Subdomains/WHOIS,
 Email → Breaches) über eine schlanke, handgeschriebene Tool-Oberfläche
-(13 Tools statt 1:1-API-Kopie).
+(15 Tools statt 1:1-API-Kopie).
 
 Endpunkte und Payload-Formate sind gegen den Upstream-Quellcode verifiziert
 (`flowsint-api/app/api/routes/`, Graph-Typen in `flowsint-core`,
@@ -68,15 +68,16 @@ zusätzlich den echten Login.
 |---|---|
 | `whoami` | Verbindung/Logind prüfen |
 | `list_investigations` / `create_investigation` | Investigations verwalten |
-| `list_sketches` / `create_sketch` | Sketches (Graph-Arbeitsbereiche) |
+| `list_sketches` / `create_sketch` | Sketches (Graph-Arbeitsbereiche); Display-Feld `name` wie bei Investigations |
 | `add_node` | IOC-Knoten anlegen (Typ + value, z. B. `Domain`/`example.com`) |
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
+| `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
 | `get_graph` | Graph kompakt lesen (Nodes/Edges, getrimmt) |
 | `list_enrichers` | verfügbare Enricher inkl. Inputs/Outputs/Params |
 | `launch_enricher` | **teuer/OPSEC**: Enricher startet ausgehende Requests an Ziel-/Dritt-Infrastruktur |
 | `run_flow` | **teuer/OPSEC**: Flow (Enricher-Kette) starten; ohne `flow_id` werden Flows gelistet |
 | `get_sketch_logs` | Logs nach Enricher/Flow-Launch lesen (Events mit `payload`-Inhalt) |
-| `get_scan_status` | Task-Status (`PENDING`/`RUNNING`/`COMPLETED`/`FAILED`) per Task-ID oder pro Sketch |
+| `get_scan_status` | Task-Status (`PENDING`/`RUNNING`/`COMPLETED`/`FAILED`) per Task-ID oder pro Sketch — `COMPLETED` heißt nur „Task durchgelaufen", Enricher-Fehler stehen als `FAILED` in den Logs |
 
 Typischer Triage-Ablauf: `create_investigation` → `create_sketch` →
 `add_node` → `launch_enricher` → `get_scan_status` → `get_sketch_logs` →

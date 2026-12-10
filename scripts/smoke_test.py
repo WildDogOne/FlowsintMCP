@@ -27,6 +27,8 @@ EXPECTED_TOOLS = {
     "create_sketch",
     "add_node",
     "add_relation",
+    "delete_nodes",
+    "delete_relations",
     "get_graph",
     "list_enrichers",
     "launch_enricher",

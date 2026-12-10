@@ -25,6 +25,8 @@ EXPECTED_TOOLS = [
     "create_sketch",
     "add_node",
     "add_relation",
+    "delete_nodes",
+    "delete_relations",
     "get_graph",
     "list_enrichers",
     "launch_enricher",
@@ -64,6 +66,10 @@ class MockFlowsint:
             return resp({**body, "id": "n1"})
         if path == "/api/sketches/sk1/relations/add":
             return resp({**body, "id": "e1"})
+        if path == "/api/sketches/sk1/nodes" and method == "DELETE":
+            return resp({"status": "nodes deleted", **body})
+        if path == "/api/sketches/sk1/relationships" and method == "DELETE":
+            return resp({"status": "relationships deleted", **body})
         if path == "/api/sketches/sk1/graph":
             return resp({
                 # upstream get_graph returns {"nds": ..., "rls": ...}
@@ -131,6 +137,11 @@ async def test_tool_surface_is_complete(mock_server):
         by_name = {t.name: t for t in tools}
         assert "OPSEC" in by_name["launch_enricher"].description
         assert "OPSEC" in by_name["run_flow"].description
+        assert "DESTRUCTIVE" in by_name["delete_nodes"].description
+        assert "DESTRUCTIVE" in by_name["delete_relations"].description
+        # machine-readable destructive signal for clients, not just prose
+        assert by_name["delete_nodes"].annotations.destructive_hint is True
+        assert by_name["delete_relations"].annotations.destructive_hint is True
 
 
 async def test_whoami_strips_sensitive_fields(mock_server):
@@ -148,10 +159,12 @@ async def test_investigation_and_sketch_flow(mock_server):
         invs = await call(client, "list_investigations", {})
         assert invs["count"] == 1
         assert invs["items"][0]["description"].endswith("[truncated]")
-        sk = await call(client, "create_sketch", {"title": "S", "investigation_id": "inv1"})
-        assert sk["id"] == "sk1"
+        sk = await call(client, "create_sketch", {"name": "S", "investigation_id": "inv1"})
+        assert sk["id"] == "sk1" and sk["name"] == "S"
+        sent = api.requests[-1][2]
+        assert sent["title"] == "S"  # wrapper maps name -> upstream title
         sks = await call(client, "list_sketches", {"investigation_id": "inv1"})
-        assert sks["items"][0]["title"] == "Triage"
+        assert sks["items"][0]["name"] == "Triage" and "title" not in sks["items"][0]
 
 
 async def test_add_node_maps_primary_field(mock_server):
@@ -175,6 +188,23 @@ async def test_add_node_maps_primary_field(mock_server):
 
         with pytest.raises(ToolError, match="one-way"):
             await client.call_tool("add_relation", {"sketch_id": "sk1", "source_id": "n1", "target_id": "n2", "relation_type": "sideways"})
+
+
+async def test_delete_tools_send_element_id_bodies(mock_server):
+    server, api = mock_server
+    async with Client(server) as client:
+        out = await call(client, "delete_nodes", {"sketch_id": "sk1", "node_ids": ["4:abc:5"]})
+        assert out["status"] == "nodes deleted"
+        sent = api.requests[-1][2]
+        assert api.requests[-1][0] == "DELETE"
+        assert sent == {"nodeIds": ["4:abc:5"]}
+
+        out = await call(client, "delete_relations", {"sketch_id": "sk1", "relation_ids": ["5:abc:1"]})
+        assert out["status"] == "relationships deleted"
+        assert api.requests[-1][2] == {"relationshipIds": ["5:abc:1"]}
+
+        with pytest.raises(ToolError, match="must not be empty"):
+            await client.call_tool("delete_nodes", {"sketch_id": "sk1", "node_ids": []})
 
 
 async def test_get_graph_compact(mock_server):

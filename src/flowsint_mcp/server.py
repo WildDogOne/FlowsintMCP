@@ -1,6 +1,6 @@
 """Builds and runs the Flowsint MCP server.
 
-Thin hand-written tool surface (13 tools) over Flowsint's FastAPI REST API —
+Thin hand-written tool surface (15 tools) over Flowsint's FastAPI REST API —
 deliberately not a 1:1 API copy. Endpoint payloads were verified against the
 upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
 flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from .client import FlowsintClient, FlowsintError, build_flowsint_client
 
@@ -54,10 +55,13 @@ into the sketch graph. Typical IOC triage: create_investigation ->
 create_sketch -> add_node -> launch_enricher -> get_scan_status ->
 get_sketch_logs -> get_graph.
 WARNING: launch_enricher and run_flow cause outbound requests to
-third-party/target infrastructure (OPSEC-sensitive). Node/edge lists are
+third-party/target infrastructure (OPSEC-sensitive). delete_nodes and
+delete_relations are DESTRUCTIVE and permanent. Node/edge lists are
 compacted; `count` shows the real size when `truncated` is true.
-Investigations use `name`, sketches use `title`. Node ids are Neo4j element
-ids, only stable for the current graph — re-read get_graph after enricher runs.
+Investigations and sketches both take their display field as `name`. Node
+ids are Neo4j element ids, only stable for the current graph — re-read
+get_graph after enricher runs. Scan status COMPLETED does not imply enricher
+success — check get_sketch_logs for FAILED events.
 """
 
 
@@ -91,6 +95,13 @@ def _cap(items: Any, limit: int) -> Any:
         "truncated": len(items) > limit,
         "items": items[:limit],
     }
+
+
+def _sketch_view(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize upstream sketch `title` to `name` (investigations use name)."""
+    if "title" in item:
+        item["name"] = item.pop("title")
+    return item
 
 
 mcp = FastMCP("flowsint", instructions=INSTRUCTIONS)
@@ -129,10 +140,7 @@ def whoami() -> Dict[str, Any]:
 
 @mcp.tool()
 def list_investigations() -> Dict[str, Any]:
-    """List investigations the account can access (id, name, role, status).
-
-    Note: investigations are keyed by `name`; sketches by `title`.
-    """
+    """List investigations the account can access (id, name, role, status)."""
     data = _get_client().get("/api/investigations")
     items = [_pick(x, ["id", "name", "description", "status", "current_user_role", "updated_at"]) for x in data]
     return _cap(items, 50)
@@ -142,8 +150,8 @@ def list_investigations() -> Dict[str, Any]:
 def create_investigation(name: str, description: str = "") -> Dict[str, Any]:
     """Create a new investigation. Returns its id, needed for create_sketch.
 
-    Investigations take `name` here; create_sketch takes `title` (matches the
-    upstream API).
+    Both investigations and sketches take their display field as `name`
+    (the wrapper maps it to the upstream `title` for sketches).
     """
     return _pick(
         _get_client().post("/api/investigations/create", json={"name": name, "description": description}),
@@ -156,30 +164,32 @@ def create_investigation(name: str, description: str = "") -> Dict[str, Any]:
 
 @mcp.tool()
 def list_sketches(investigation_id: Optional[str] = None) -> Dict[str, Any]:
-    """List sketches, optionally only those of one investigation."""
+    """List sketches, optionally only those of one investigation.
+
+    Sketch display field is `name` (upstream calls it `title`).
+    """
     client = _get_client()
     if investigation_id:
         data = client.get(f"/api/investigations/{investigation_id}/sketches")
     else:
         data = client.get("/api/sketches")
-    items = [_pick(x, ["id", "title", "description", "investigation_id", "updated_at"]) for x in data]
+    items = [_sketch_view(_pick(x, ["id", "title", "description", "investigation_id", "updated_at"])) for x in data]
     return _cap(items, 50)
 
 
 @mcp.tool()
-def create_sketch(title: str, investigation_id: str, description: str = "") -> Dict[str, Any]:
+def create_sketch(name: str, investigation_id: str, description: str = "") -> Dict[str, Any]:
     """Create a sketch (graph workspace) inside an investigation.
 
     investigation_id must come from list_investigations or create_investigation.
-    The sketch's display field is `title` (investigations use `name`).
+    The display field is `name` here, like for investigations (the wrapper
+    maps it to the upstream `title` field).
     """
-    return _pick(
-        _get_client().post(
-            "/api/sketches/create",
-            json={"title": title, "description": description, "investigation_id": investigation_id},
-        ),
-        ["id", "title", "description", "investigation_id"],
+    result = _get_client().post(
+        "/api/sketches/create",
+        json={"title": name, "description": description, "investigation_id": investigation_id},
     )
+    return _sketch_view(_pick(result, ["id", "title", "description", "investigation_id"]))
 
 
 # -- graph --------------------------------------------------------------------
@@ -251,6 +261,32 @@ def add_relation(
         f"/api/sketches/{sketch_id}/relations/add",
         json={"source": source_id, "target": target_id, "type": relation_type, "label": label},
     )
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
+def delete_nodes(sketch_id: str, node_ids: List[str]) -> Dict[str, Any]:
+    """DESTRUCTIVE: delete nodes (and their edges) from a sketch graph.
+
+    node_ids are Neo4j element ids from get_graph/add_node. Use this to clean
+    up duplicates from test runs. Upstream soft-deletes (deleted_at flag):
+    nodes and their edges disappear from the graph but are not purged.
+    """
+    if not node_ids:
+        raise FlowsintError("node_ids must not be empty — pass ids from get_graph.")
+    return _get_client().request("DELETE", f"/api/sketches/{sketch_id}/nodes", json={"nodeIds": node_ids})
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
+def delete_relations(sketch_id: str, relation_ids: List[str]) -> Dict[str, Any]:
+    """DESTRUCTIVE: delete relations (edges) from a sketch graph.
+
+    relation_ids are edge ids from get_graph (the `id` field of edges).
+    Nodes stay; only the connections are removed (soft delete via
+    deleted_at flag).
+    """
+    if not relation_ids:
+        raise FlowsintError("relation_ids must not be empty — pass edge ids from get_graph.")
+    return _get_client().request("DELETE", f"/api/sketches/{sketch_id}/relationships", json={"relationshipIds": relation_ids})
 
 
 @mcp.tool()
@@ -394,7 +430,10 @@ def get_scan_status(scan_id: Optional[str] = None, sketch_id: Optional[str] = No
     Pass scan_id = the task id returned by launch_enricher/run_flow for one
     task, or sketch_id to list all scans of a sketch (scan_id wins if both are
     given). status transitions: PENDING -> RUNNING -> COMPLETED / FAILED.
-    Pair with get_sketch_logs for findings detail.
+    CAVEAT: COMPLETED means the task ran to the end, NOT that every enricher
+    step succeeded — enricher-internal failures (e.g. missing vault secrets)
+    surface only as FAILED entries in get_sketch_logs. Always check the logs
+    for FAILED before trusting scan results.
     """
     client = _get_client()
     if scan_id:
