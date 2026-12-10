@@ -107,7 +107,7 @@ class MockFlowsint:
             return resp({
                 # upstream get_graph returns {"nds": ..., "rls": ...}
                 "nds": [
-                    {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeProperties": {"address": "1.2.3.4", "isp": "x"}, "x": 1, "y": 2},
+                    {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeColor": "#f76808", "nodeProperties": {"address": "1.2.3.4", "isp": "x"}, "x": 1, "y": 2},
                     {"id": "n2", "nodeLabel": "AS15169", "nodeType": "ASN", "nodeProperties": {"asn_str": "AS15169"}},
                 ],
                 "rls": [{"id": "e1", "source": "n1", "target": "n2", "label": "BELONGS_TO", "weight": 1}],
@@ -335,9 +335,12 @@ async def test_get_graph_compact(mock_server):
     async with Client(server) as client:
         g = await call(client, "get_graph", {"sketch_id": "sk1"})
         assert g["node_count"] == 2 and g["edge_count"] == 1
-        assert g["nodes"][0] == {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip"}
+        # nodeColor visible in the compact view (bug 12), absent when unset
+        assert g["nodes"][0] == {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeColor": "#f76808"}
+        assert "nodeColor" not in g["nodes"][1]
         g = await call(client, "get_graph", {"sketch_id": "sk1", "include_properties": True})
         assert g["nodes"][0]["nodeProperties"] == {"address": "1.2.3.4", "isp": "x"}
+        assert g["nodes"][0]["nodeColor"] == "#f76808" and g["nodes"][0]["x"] == 1
 
 
 async def test_launch_enricher_and_run_flow(mock_server):

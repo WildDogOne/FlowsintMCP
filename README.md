@@ -76,7 +76,7 @@ zusätzlich den echten Login.
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
 | `update_node` | Node-Felder merge-update (`note`, `nodeColor`, Position, `nodeProperties`-Reparatur) |
 | `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
-| `get_graph` | Graph kompakt lesen (Nodes/Edges, getrimmt) |
+| `get_graph` | Graph kompakt lesen (Nodes/Edges inkl. `nodeColor`, getrimmt; `include_properties` für Vollständigkeit) |
 | `list_enrichers` | verfügbare Enricher inkl. Inputs/Outputs/Params |
 | `launch_enricher` | **teuer/OPSEC**: Enricher startet ausgehende Requests an Ziel-/Dritt-Infrastruktur |
 | `run_flow` | **teuer/OPSEC**: Flow (Enricher-Kette) starten; ohne `flow_id` werden Flows gelistet |

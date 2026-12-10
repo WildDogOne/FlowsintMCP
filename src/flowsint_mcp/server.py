@@ -498,8 +498,11 @@ def delete_relations(sketch_id: str, relation_ids: List[str]) -> Dict[str, Any]:
 
 @mcp.tool()
 def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any]:
-    """Read a sketch graph in compact form: nodes (id/label/type) and edges
-    (id/source/target/label). Set include_properties=true for full node data.
+    """Read a sketch graph in compact form: nodes (id/label/type/color) and
+    edges (id/source/target/label). `nodeColor` appears when set via
+    update_node, so color schemes are verifiable through MCP. Set
+    include_properties=true for full node data (properties, size/icon/shape,
+    position).
 
     Large graphs are truncated; `count` shows the real size.
     """
@@ -510,8 +513,16 @@ def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any
     # (not nodes/edges); accept both spellings defensively.
     nodes = data.get("nds") or data.get("nodes") or []
     edges = data.get("rls") or data.get("edges") or []
+    # nodeColor/size/icon/... are top-level GraphNode fields upstream
+    # (neo4j_dict_to_graph_node), NOT inside nodeProperties.
     node_view = [
-        _pick(n, ["id", "nodeLabel", "nodeType", "nodeProperties"] if include_properties else ["id", "nodeLabel", "nodeType"])
+        _pick(
+            n,
+            ["id", "nodeLabel", "nodeType", "nodeColor", "nodeSize", "nodeIcon",
+             "nodeShape", "nodeFlag", "nodeImage", "x", "y", "nodeProperties"]
+            if include_properties
+            else ["id", "nodeLabel", "nodeType", "nodeColor"],
+        )
         for n in nodes
     ]
     edge_view = [_pick(e, ["id", "source", "target", "label"]) for e in edges]
