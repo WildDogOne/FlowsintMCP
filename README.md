@@ -71,8 +71,8 @@ zusätzlich den echten Login.
 | `delete_investigation` | **destruktiv/permanent**: Investigation inkl. aller Sketches löschen (nur Owner) |
 | `list_sketches` / `create_sketch` | Sketches (Graph-Arbeitsbereiche); Display-Feld `name` wie bei Investigations |
 | `delete_sketch` | **destruktiv/permanent**: Sketch inkl. Graph löschen |
-| `add_node` | IOC-Knoten anlegen; `node_type` = kanonischer Lowercase-Key (`ip`, `domain`, …), validiert gegen die Typ-Registry |
-| `list_node_types` | kanonische Node-Typen inkl. Custom-Types (Ontologie via `GET /api/types`) |
+| `add_node` | IOC-Knoten anlegen; `node_type` = kanonischer Lowercase-Key (`ip`, `domain`, …), validiert gegen die Typ-Registry; Pflichtfelder werden aus `value` gefüllt bzw. eingefordert (fehlende Pflichtfelder sprengen sonst den ganzen Sketch) |
+| `list_node_types` | kanonische Node-Typen inkl. Custom-Types + Pflichtfelder (Ontologie via `GET /api/types`) |
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
 | `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
 | `get_graph` | Graph kompakt lesen (Nodes/Edges, getrimmt) |

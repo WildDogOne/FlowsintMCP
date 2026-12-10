@@ -44,11 +44,19 @@ class MockFlowsint:
 
     def __init__(self) -> None:
         self.requests: List[Tuple[str, str, Any]] = []
+        self.node_readback_fails = False
         self.types_payload = [
-            {"id": "t1", "type": "Ip", "key": "ip", "label": "Ip", "label_key": "address", "fields": []},
-            {"id": "t2", "type": "Domain", "key": "domain", "label": "Domain", "label_key": "domain", "fields": []},
-            {"id": "t3", "type": "Email", "key": "email", "label": "Email", "label_key": "email", "fields": []},
-            {"id": "t4", "type": "Ticket", "key": "ticket", "label": "Ticket", "label_key": "number", "fields": []},
+            {"id": "t1", "type": "Ip", "key": "ip", "label": "Ip", "label_key": "address",
+             "fields": [{"name": "address", "required": True}, {"name": "isp", "required": False}]},
+            {"id": "t2", "type": "Domain", "key": "domain", "label": "Domain", "label_key": "domain",
+             "fields": [{"name": "domain", "required": True}]},
+            {"id": "t3", "type": "Email", "key": "email", "label": "Email", "label_key": "email",
+             "fields": [{"name": "email", "required": True}]},
+            {"id": "t4", "type": "Ticket", "key": "ticket", "label": "Ticket", "label_key": "number",
+             "fields": [{"name": "number", "required": True}, {"name": "status", "required": True}]},
+            {"id": "t5", "type": "CryptoWalletTransaction", "key": "cryptowallettransaction",
+             "label": "CryptoWalletTransaction", "label_key": "source",
+             "fields": [{"name": "source", "required": True}]},
         ]
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
@@ -79,7 +87,13 @@ class MockFlowsint:
             assert request.url.params["flat"] == "true"
             return resp(self.types_payload)
         if path == "/api/sketches/sk1/nodes/add":
-            return resp({**body, "id": "n1"})
+            # upstream shape: {"status": "node added", "node": GraphNode with id}
+            return resp({"status": "node added", "node": {**body, "id": "n1"}})
+        if path == "/api/sketches/sk1/nodes/n1" and method == "GET":
+            # read-back guard endpoint (get_neighbors); 500 = node won't deserialize
+            if self.node_readback_fails:
+                return httpx2.Response(500, json={"detail": "Failed to retrieve related nodes"}, request=request)
+            return resp({"nds": [{"id": "n1", "nodeLabel": "x", "nodeType": "ip"}], "rls": []})
         if path == "/api/sketches/sk1/relations/add":
             return resp({**body, "id": "e1"})
         if path == "/api/sketches/sk1/nodes" and method == "DELETE":
@@ -124,6 +138,14 @@ class MockFlowsint:
         return httpx2.Response(404, json={"detail": f"no route {path}"}, request=request)
 
 
+    def last_body_for(self, method: str, path: str) -> Any:
+        """Last recorded request body for method+path (read-back GETs follow POSTs)."""
+        for m, p, b in reversed(self.requests):
+            if m == method and p == path:
+                return b
+        raise AssertionError(f"no recorded {method} {path}")
+
+
 @pytest.fixture()
 def mock_server(monkeypatch: pytest.MonkeyPatch) -> Tuple[Any, MockFlowsint]:
     """The real server, with its HTTP client pointed at a mock transport."""
@@ -136,7 +158,7 @@ def mock_server(monkeypatch: pytest.MonkeyPatch) -> Tuple[Any, MockFlowsint]:
         transport=transport,
     ))
     monkeypatch.setattr(server_module, "_client", None)
-    monkeypatch.setattr(server_module, "_TYPE_KEYS", None)
+    monkeypatch.setattr(server_module, "_TYPE_REGISTRY", None)
     yield server_module.build_server(), api
 
 
@@ -188,31 +210,48 @@ async def test_investigation_and_sketch_flow(mock_server):
         assert sks["items"][0]["name"] == "Triage" and "title" not in sks["items"][0]
 
 
-async def test_add_node_maps_primary_field(mock_server):
+async def test_add_node_fills_required_fields(mock_server):
     server, api = mock_server
     async with Client(server) as client:
         node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "Ip", "value": "1.2.3.4"})
-        assert node["id"] == "n1"
-        sent = api.requests[-1][2]
+        assert node["node"]["id"] == "n1"
+        sent = api.last_body_for("POST", "/api/sketches/sk1/nodes/add")
         assert sent["nodeType"] == "ip"  # PascalCase auto-normalized to canonical key
-        assert sent["nodeProperties"] == {"address": "1.2.3.4"}
+        assert sent["nodeProperties"] == {"address": "1.2.3.4"}  # lone required field from `value`
         assert sent["nodeLabel"] == "1.2.3.4"
         assert sent["id"] is None  # required key, nullable — Neo4j assigns the real element id
+        # read-back guard ran
+        assert ("GET", "/api/sketches/sk1/nodes/n1", None) in api.requests
 
         # unknown type rejected against the live registry, with the valid list
         with pytest.raises(ToolError, match="Canonical keys are") as exc:
             await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "Weird", "value": "x"})
         assert "'ip'" in str(exc.value) and "'ticket'" in str(exc.value)
 
-        # custom registry type without known primary field needs explicit properties
-        with pytest.raises(ToolError, match="primary field"):
+        # multi-required type (ticket: number+status) cannot come from one value
+        with pytest.raises(ToolError, match="requires fields"):
             await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1"})
-        node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1", "properties": {"number": "T-1"}})
-        assert api.requests[-1][2]["nodeType"] == "ticket"
-        assert api.requests[-1][2]["nodeProperties"] == {"number": "T-1"}
+        await call(client, "add_node", {
+            "sketch_id": "sk1", "node_type": "ticket", "value": "T-1",
+            "properties": {"number": "T-1", "status": "open"},
+        })
+        sent = api.last_body_for("POST", "/api/sketches/sk1/nodes/add")
+        assert sent["nodeType"] == "ticket"
+        assert sent["nodeProperties"] == {"number": "T-1", "status": "open"}
+
+        # nested-model required field is wrapped, not assigned raw
+        await call(client, "add_node", {"sketch_id": "sk1", "node_type": "cryptowallettransaction", "value": "0xabc"})
+        sent = api.last_body_for("POST", "/api/sketches/sk1/nodes/add")
+        assert sent["nodeProperties"] == {"source": {"address": "0xabc"}}
+
+        # read-back failure surfaces with a repair hint instead of silently
+        # leaving a sketch-wide 500 behind
+        api.node_readback_fails = True
+        with pytest.raises(ToolError, match="failed read-back"):
+            await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "Ip", "value": "9.9.9.9"})
 
         await client.call_tool("add_relation", {"sketch_id": "sk1", "source_id": "n1", "target_id": "n2", "label": "BELONGS_TO"})
-        sent = api.requests[-1][2]
+        sent = api.last_body_for("POST", "/api/sketches/sk1/relations/add")
         assert sent == {"source": "n1", "target": "n2", "type": "one-way", "label": "BELONGS_TO"}
 
         with pytest.raises(ToolError, match="one-way"):
@@ -224,9 +263,12 @@ async def test_empty_registry_falls_back_to_builtin_keys(mock_server):
     api.types_payload = []  # malformed/empty registry answer must not poison validation
     async with Client(server) as client:
         node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "Ip", "value": "1.2.3.4"})
-        assert api.requests[-1][2]["nodeType"] == "ip"  # built-in fallback keys work
+        assert api.last_body_for("POST", "/api/sketches/sk1/nodes/add")["nodeType"] == "ip"  # built-in fallback keys work
         with pytest.raises(ToolError, match="Canonical keys are"):
             await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1"})
+        # static REQUIRED_FIELDS still enforced in fallback mode (dnsrecord: value+record_type)
+        with pytest.raises(ToolError, match="requires fields"):
+            await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "DnsRecord", "value": "x"})
 
 
 async def test_list_node_types(mock_server):
@@ -236,8 +278,9 @@ async def test_list_node_types(mock_server):
         keys = {i["key"] for i in types["items"]}
         assert {"ip", "domain", "email", "ticket"} <= keys
         ip = next(i for i in types["items"] if i["key"] == "ip")
-        assert ip["primary_field"] == "address"
-        assert "primary_field" not in next(i for i in types["items"] if i["key"] == "ticket")
+        assert ip["required_fields"] == ["address"]  # live registry fields
+        ticket = next(i for i in types["items"] if i["key"] == "ticket")
+        assert ticket["required_fields"] == ["number", "status"]
 
 
 async def test_delete_investigation_and_sketch_handle_204(mock_server):

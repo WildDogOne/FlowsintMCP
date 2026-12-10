@@ -21,25 +21,63 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from .client import FlowsintClient, FlowsintError, build_flowsint_client
+from .client import FlowsintAPIError, FlowsintClient, FlowsintError, build_flowsint_client
 
-# Primary property per Flowsint node type, keyed by the CANONICAL lowercase
-# registry key (upstream stores nodeType as the lowercased Pydantic class
-# name — see GET /api/types and TYPE_REGISTRY). add_node() puts `value` into
-# this property unless `properties` overrides it.
-PRIMARY_FIELDS: Dict[str, str] = {
-    "domain": "domain",
-    "ip": "address",
-    "email": "email",
-    "website": "url",
-    "organization": "name",
-    "individual": "full_name",
-    "username": "value",
-    "phone": "number",
-    "phrase": "text",
-    "asn": "asn_str",
-    "cidr": "network",
-    "dnsrecord": "value",
+# Required fields that are nested FlowsintType models instead of scalars
+# (upstream has no str->model coercion): a lone required field listed here
+# gets `value` wrapped into the nested model's own required field instead of
+# assigned raw — a bare string would fail deserialization of the whole sketch.
+NESTED_REQUIRED: Dict[str, Dict[str, str]] = {
+    "cryptowallettransaction": {"source": "address"},
+    "cryptonft": {"wallet": "address"},
+}
+
+# Required (non-optional, no-default) fields per built-in Flowsint type,
+# keyed by canonical lowercase type — extracted from the upstream
+# flowsint-types models (AST scan of Field(...) without default). add_node
+# auto-fills a lone required field from `value` and rejects types whose
+# remaining required fields it cannot guess: missing required fields make
+# upstream's graph deserialization fail for the ENTIRE sketch (HTTP 500).
+# Types upstream's GET /api/types never lists (affiliation, script, whois)
+# are intentionally absent — they cannot be added through this wrapper.
+REQUIRED_FIELDS: Dict[str, List[str]] = {
+    "alias": ["alias"],
+    "asn": ["asn_str"],
+    "bankaccount": ["account_number"],
+    "breach": ["name"],
+    "cidr": ["network"],
+    "credential": ["username"],
+    "creditcard": ["card_number"],
+    "cryptonft": ["wallet", "contract_address", "token_id"],
+    "cryptowallet": ["address"],
+    "cryptowallettransaction": ["source"],
+    "device": ["device_id"],
+    "dnsrecord": ["value", "record_type"],
+    "document": ["title"],
+    "domain": ["domain"],
+    "email": ["email"],
+    "file": ["filename"],
+    "gravatar": ["src", "hash"],
+    "individual": [],
+    "ip": ["address"],
+    "leak": ["name"],
+    "location": ["address", "city", "country", "zip"],
+    "malware": ["name"],
+    "message": ["message_id", "content"],
+    "organization": ["name"],
+    "phone": ["number"],
+    "phrase": ["text"],
+    "port": ["number"],
+    "reputationscore": ["entity_id"],
+    "riskprofile": ["entity_id"],
+    "session": ["session_id"],
+    "socialaccount": [],
+    "sslcertificate": ["subject"],
+    "technology": ["name"],
+    "username": ["value"],
+    "weapon": ["name"],
+    "website": ["url"],
+    "webtracker": ["tracker_id"],
 }
 
 # Long-running (Celery-dispatching) calls get a more generous timeout.
@@ -113,9 +151,10 @@ mcp = FastMCP("flowsint", instructions=INSTRUCTIONS)
 
 _client: Optional[FlowsintClient] = None
 
-# Canonical node-type keys from GET /api/types (lowercase registry keys,
-# custom types included); fetched once and cached for the process lifetime.
-_TYPE_KEYS: Optional[Dict[str, str]] = None
+# Canonical node-type info from GET /api/types (lowercase keys, custom types
+# included): key -> {"label": str, "required": [field names]}. Fetched once
+# and cached for the process lifetime.
+_TYPE_REGISTRY: Optional[Dict[str, Dict[str, Any]]] = None
 
 
 def _get_client() -> FlowsintClient:
@@ -126,24 +165,32 @@ def _get_client() -> FlowsintClient:
     return _client
 
 
-def _node_type_keys(refresh: bool = False) -> Dict[str, str]:
-    """Canonical node-type keys (key -> label) from the live type registry.
+def _node_type_registry(refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Canonical node types (key -> label + required fields) from the live registry.
 
     Only a non-empty registry is cached; an empty/malformed answer yields {}
-    (callers fall back) so it can never poison the cache for the process.
+    (callers fall back to the static REQUIRED_FIELDS map) so it can never
+    poison the cache for the process.
     """
-    global _TYPE_KEYS
-    if _TYPE_KEYS is None or refresh:
+    global _TYPE_REGISTRY
+    if _TYPE_REGISTRY is None or refresh:
         client = _get_client()
         leaves = client.get("/api/types", params={"flat": "true"})
-        fetched = {
-            str(x["key"]): str(x.get("label", x["key"]))
-            for x in (leaves if isinstance(leaves, list) else [])
-            if isinstance(x, dict) and x.get("key")
-        }
+        fetched: Dict[str, Dict[str, Any]] = {}
+        for x in (leaves if isinstance(leaves, list) else []):
+            if isinstance(x, dict) and x.get("key"):
+                required = [
+                    str(f["name"])
+                    for f in (x.get("fields") or [])
+                    if isinstance(f, dict) and f.get("required") and f.get("name")
+                ]
+                fetched[str(x["key"])] = {
+                    "label": str(x.get("label", x["key"])),
+                    "required": required,
+                }
         if fetched:
-            _TYPE_KEYS = fetched
-    return _TYPE_KEYS or {}
+            _TYPE_REGISTRY = fetched
+    return _TYPE_REGISTRY or {}
 
 
 # -- auth / connection -------------------------------------------------------
@@ -268,11 +315,15 @@ def add_node(
     why validation happens here. NOTE: enricher categories (list_enrichers)
     are a DIFFERENT namespace (PascalCase) — do not mix them up.
 
-    `value` is stored in the type's primary field (domain->domain, ip->address,
-    email->email, website->url, asn->asn_str, cidr->network, …). Pass
-    `properties` to set or override additional fields — required for custom
-    types, whose primary field the wrapper cannot know. Returns the created
-    node incl. its id, which you need for add_relation and launch_enricher.
+    `value` is stored in the type's single required field (ip->address,
+    domain->domain, malware->name, …). Types with several required fields
+    (dnsrecord, location, message, …) or custom types need them passed via
+    `properties` — the tool refuses instead of creating a node that upstream
+    cannot deserialize, which would break the ENTIRE sketch graph (HTTP 500
+    on get_graph). It also read-back-checks each added node and reports a
+    repair hint if it fails. Returns the upstream envelope
+    {"status": "node added", "node": {...}} — the node's id is in `node.id`,
+    needed for add_relation and launch_enricher.
 
     Note: the backend assigns node ids itself (Neo4j element ids, format
     "4:<sketch-uuid>:<n>", MERGE on type+label+sketch); they are only stable
@@ -283,29 +334,40 @@ def add_node(
     """
     canonical = node_type.strip().lower()
     try:
-        valid = _node_type_keys()
+        registry = _node_type_registry()
     except FlowsintError:
-        valid = {}
-    if not valid:
-        # Registry unreachable or empty — fall back to the built-in key set so
-        # common types still work (deliberately uncached: next call retries
-        # the live registry); anything else is rejected.
-        valid = {k: k for k in PRIMARY_FIELDS}
-    if canonical not in valid:
+        registry = {}
+    if not registry:
+        # Registry unreachable or empty — fall back to the built-in type set
+        # with the static REQUIRED_FIELDS map so common types still work
+        # (deliberately uncached: next call retries the live registry).
+        registry = {k: {"label": k, "required": []} for k in REQUIRED_FIELDS}
+    if canonical not in registry:
         raise FlowsintError(
             f"Unknown node_type {node_type!r}. Canonical keys are: "
-            f"{sorted(valid)}. Use list_node_types for the current registry "
+            f"{sorted(registry)}. Use list_node_types for the current registry "
             "(custom types included); node types are lowercase, enricher "
             "categories are a different namespace."
         )
+    required = registry[canonical].get("required") or REQUIRED_FIELDS.get(canonical, [])
+    # `or` also re-applies the static map when the live registry reports no
+    # required fields — deliberate fail-safe: over-demanding beats corrupting
+    # the sketch graph if upstream flags go stale.
     props: Dict[str, Any] = dict(properties or {})
-    primary = PRIMARY_FIELDS.get(canonical)
-    if primary and primary not in props:
-        props[primary] = value
-    elif not primary and not props:
+    missing = [f for f in required if f not in props]
+    if len(missing) == 1:
+        # Single required field (the common case: ip->address, malware->name,
+        # …): fill it from `value`, wrapped for nested-model fields.
+        field = missing[0]
+        nested = NESTED_REQUIRED.get(canonical, {}).get(field)
+        props[field] = {nested: value} if nested else value
+    elif len(missing) > 1:
         raise FlowsintError(
-            f"node_type {canonical!r} has no known primary field (custom type?): "
-            "pass an explicit `properties` dict with at least its required field."
+            f"node_type {canonical!r} requires fields {missing} that cannot all "
+            f"come from a single value — pass them via `properties`, e.g. "
+            f"properties={{{missing[0]!r}: {value!r}, ...rest}}. "
+            "Creating the node without required fields would break graph "
+            "deserialization for the whole sketch (upstream HTTP 500)."
         )
     payload: Dict[str, Any] = {
         # GraphNode.id is a REQUIRED key in the upstream Pydantic model
@@ -319,7 +381,24 @@ def add_node(
         "x": x,
         "y": y,
     }
-    return _get_client().post(f"/api/sketches/{sketch_id}/nodes/add", json=payload)
+    client = _get_client()
+    result = client.post(f"/api/sketches/{sketch_id}/nodes/add", json=payload)
+    # Read-back guard: upstream only fails when the stored node cannot be
+    # deserialized (missing required fields) — by then the WHOLE sketch's
+    # /graph breaks with 500, so surface it here with a repair hint.
+    node = result.get("node") if isinstance(result, dict) else None
+    node_id = node.get("id") if isinstance(node, dict) else None
+    if node_id:
+        try:
+            client.get(f"/api/sketches/{sketch_id}/nodes/{node_id}")
+        except FlowsintAPIError as exc:
+            raise FlowsintError(
+                f"Node was added but failed read-back ({exc}). The sketch may "
+                f"not deserialize — repair it via PUT /api/sketches/{sketch_id}/"
+                f"nodes/edit (set the missing fields in nodeProperties) or "
+                f"delete_nodes([{node_id!r}])."
+            ) from exc
+    return result
 
 
 @mcp.tool()
@@ -327,13 +406,20 @@ def list_node_types(refresh: bool = False) -> Dict[str, Any]:
     """List canonical node types (the ontology for add_node's node_type).
 
     Keys are the canonical lowercase types stored in the graph (ip, domain,
-    email, …) including published custom types; `label` is display-only.
-    Set refresh=true to re-read the registry (e.g. after adding a custom type).
+    email, …) including published custom types; `label` is display-only and
+    `required_fields` lists the properties add_node must ensure — a lone
+    required field is auto-filled from `value`, multi-required types need
+    explicit `properties`. Set refresh=true to re-read the registry (e.g.
+    after adding a custom type).
     """
-    keys = _node_type_keys(refresh=refresh)
+    registry = _node_type_registry(refresh=refresh)
     items = [
-        {"key": k, "label": v, **({"primary_field": PRIMARY_FIELDS[k]} if k in PRIMARY_FIELDS else {})}
-        for k, v in sorted(keys.items())
+        {
+            "key": k,
+            "label": v.get("label", k),
+            "required_fields": v.get("required") or REQUIRED_FIELDS.get(k, []),
+        }
+        for k, v in sorted(registry.items())
     ]
     return _cap(items, 100)
 
