@@ -1,6 +1,6 @@
 """Builds and runs the Flowsint MCP server.
 
-Thin hand-written tool surface (19 tools) over Flowsint's FastAPI REST API —
+Thin hand-written tool surface (24 tools) over Flowsint's FastAPI REST API —
 deliberately not a 1:1 API copy. Endpoint payloads were verified against the
 upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
 flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
@@ -423,6 +423,155 @@ def list_node_types(refresh: bool = False) -> Dict[str, Any]:
         for k, v in sorted(registry.items())
     ]
     return _cap(items, 100)
+
+
+# Valid custom-type category values. Upstream places published custom types
+# by matching category against the category definitions' `type` field —
+# which is INCONSISTENT upstream: global/person/organization have no
+# suffix there (their *_category spellings are only the UI `key`), the
+# others carry it. Any value outside this list stores fine but keeps the
+# type invisible in GET /api/types (verified live + against upstream main).
+CUSTOM_TYPE_CATEGORIES = [
+    "global", "person", "organization",
+    "contact_category", "network_category", "security_category",
+    "files_category", "financial_category", "leak_category",
+    "crypto_category", "custom_types_category",
+]
+
+
+def _custom_type_view(item: Dict[str, Any]) -> Dict[str, Any]:
+    return _pick(
+        item,
+        ["id", "name", "status", "category", "color", "icon", "checksum", "description"],
+    )
+
+
+@mcp.tool()
+def list_custom_types(status: Optional[str] = None) -> Dict[str, Any]:
+    """List custom entity types (id, name, status, category, checksum).
+
+    status filter: draft | published | archived (omit for all). Only
+    published types show up in list_node_types/add_node.
+    """
+    if status is not None and status not in ("draft", "published", "archived"):
+        raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
+    params = {"status": status} if status else None
+    data = _get_client().get("/api/custom-types", params=params)
+    return _cap([_custom_type_view(x) for x in data if isinstance(x, dict)], 100)
+
+
+@mcp.tool()
+def create_custom_type(
+    name: str,
+    schema: Dict[str, Any],
+    description: Optional[str] = None,
+    status: str = "draft",
+    category: str = "custom_types_category",
+) -> Dict[str, Any]:
+    """Create a custom entity type from a JSON-Schema definition.
+
+    `schema` is a JSON Schema object (properties + required). Upstream
+    validates it on create and answers 400 if malformed, so no separate
+    dry-run endpoint is needed. Lands as `status="draft"`; a type is only
+    usable via add_node once `published` (use update_custom_type).
+    `category` MUST be one of: global, person, organization,
+    contact_category, network_category, security_category, files_category,
+    financial_category, leak_category, crypto_category,
+    custom_types_category — any other value stores fine but hides the type
+    from /api/types forever (upstream does not validate it; verified
+    live). color/icon cannot be set here (upstream create drops them) —
+    set them via update_custom_type. After publishing, call
+    list_node_types(refresh=true) to pick it up.
+    """
+    if status not in ("draft", "published", "archived"):
+        raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
+    if category not in CUSTOM_TYPE_CATEGORIES:
+        raise FlowsintError(
+            f"Unknown category {category!r}. Valid: {CUSTOM_TYPE_CATEGORIES}. "
+            "Anything else stores the type but hides it from /api/types."
+        )
+    body: Dict[str, Any] = {
+        "name": name,
+        # upstream CustomTypeCreate uses alias "schema" for json_schema
+        "schema": schema,
+        "status": status,
+        "category": category,
+    }
+    if description is not None:
+        body["description"] = description
+    return _custom_type_view(_get_client().post("/api/custom-types", json=body))
+
+
+@mcp.tool()
+def update_custom_type(
+    custom_type_id: str,
+    name: Optional[str] = None,
+    schema: Optional[Dict[str, Any]] = None,
+    description: Optional[str] = None,
+    status: Optional[str] = None,
+    category: Optional[str] = None,
+    color: Optional[str] = None,
+    icon: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update a custom type; only the fields you pass change.
+
+    Main use: flip status draft->published to make a type usable in
+    add_node, and fix `category` (must be one of CUSTOM_TYPE_CATEGORIES —
+    a wrong category is the known way types vanish from /api/types).
+    After publishing/repairing, list_node_types(refresh=true).
+    """
+    if status is not None and status not in ("draft", "published", "archived"):
+        raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
+    if category is not None and category not in CUSTOM_TYPE_CATEGORIES:
+        raise FlowsintError(
+            f"Unknown category {category!r}. Valid: {CUSTOM_TYPE_CATEGORIES}."
+        )
+    body: Dict[str, Any] = {}
+    if name is not None:
+        body["name"] = name
+    if schema is not None:
+        body["schema"] = schema
+    if description is not None:
+        body["description"] = description
+    if status is not None:
+        body["status"] = status
+    if category is not None:
+        body["category"] = category
+    if color is not None:
+        body["color"] = color
+    if icon is not None:
+        body["icon"] = icon
+    if not body:
+        raise FlowsintError("pass at least one field to change.")
+    return _custom_type_view(
+        _get_client().request("PUT", f"/api/custom-types/{custom_type_id}", json=body)
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
+def delete_custom_type(custom_type_id: str) -> Dict[str, Any]:
+    """DESTRUCTIVE: delete a custom entity type (upstream hard delete, 204).
+
+    custom_type_id comes from list_custom_types. Nodes already stored with
+    that type stop deserializing — archive (update_custom_type
+    status="archived") or migrate nodes before deleting.
+    """
+    _get_client().request("DELETE", f"/api/custom-types/{custom_type_id}")
+    return {"status": "custom type deleted", "custom_type_id": custom_type_id}
+
+
+@mcp.tool()
+def validate_custom_type(custom_type_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Dry-run: validate a node-properties payload against a custom type.
+
+    Returns {valid: bool, errors: [...]}. Upstream has no schema-only
+    dry-run endpoint — schemas are validated on create/update (400 there);
+    this checks a concrete payload against an existing type, e.g. before
+    add_node. custom_type_id comes from list_custom_types.
+    """
+    return _get_client().post(
+        f"/api/custom-types/{custom_type_id}/validate", json={"payload": payload}
+    )
 
 
 @mcp.tool()

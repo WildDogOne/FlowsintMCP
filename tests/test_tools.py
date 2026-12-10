@@ -27,6 +27,11 @@ EXPECTED_TOOLS = [
     "delete_sketch",
     "add_node",
     "list_node_types",
+    "list_custom_types",
+    "create_custom_type",
+    "update_custom_type",
+    "delete_custom_type",
+    "validate_custom_type",
     "add_relation",
     "update_node",
     "delete_nodes",
@@ -46,6 +51,11 @@ class MockFlowsint:
     def __init__(self) -> None:
         self.requests: List[Tuple[str, str, Any]] = []
         self.node_readback_fails = False
+        self.custom_type = {
+            "id": "ct1", "name": "network_zone", "status": "draft", "category": "network_category",
+            "color": "#3b82f6", "icon": "globe", "checksum": "abc123", "description": "net zone",
+            "schema": {"type": "object", "required": ["zone_name"]},
+        }
         self.types_payload = [
             {"id": "t1", "type": "Ip", "key": "ip", "label": "Ip", "label_key": "address",
              "fields": [{"name": "address", "required": True}, {"name": "isp", "required": False}]},
@@ -87,6 +97,20 @@ class MockFlowsint:
         if path == "/api/types" and method == "GET":
             assert request.url.params["flat"] == "true"
             return resp(self.types_payload)
+        if path == "/api/custom-types" and method == "GET":
+            got = request.url.params.get("status")
+            items = [self.custom_type] if not got or got == self.custom_type["status"] else []
+            return resp(items)
+        if path == "/api/custom-types" and method == "POST":
+            assert "schema" in body  # upstream alias for json_schema
+            return resp({**self.custom_type, "name": body["name"], "status": body["status"], "category": body["category"]})
+        if path == "/api/custom-types/ct1" and method == "PUT":
+            return resp({**self.custom_type, **body})
+        if path == "/api/custom-types/ct1" and method == "DELETE":
+            return httpx2.Response(204, request=request)
+        if path == "/api/custom-types/ct1/validate" and method == "POST":
+            ok = "zone_name" in body["payload"]
+            return resp({"valid": ok, "errors": None if ok else ["'zone_name' is a required property"]})
         if path == "/api/sketches/sk1/nodes/add":
             # upstream shape: {"status": "node added", "node": GraphNode with id}
             return resp({"status": "node added", "node": {**body, "id": "n1"}})
@@ -299,6 +323,46 @@ async def test_update_node_merges_updates(mock_server):
 
         with pytest.raises(ToolError, match="must not be empty"):
             await client.call_tool("update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {}})
+
+
+async def test_custom_type_tools(mock_server):
+    server, api = mock_server
+    async with Client(server) as client:
+        out = await call(client, "list_custom_types", {"status": "draft"})
+        assert out["items"][0]["id"] == "ct1" and "schema" not in out["items"][0]
+        assert await call(client, "list_custom_types", {"status": "published"}) == {"count": 0, "truncated": False, "items": []}
+
+        created = await call(client, "create_custom_type", {
+            "name": "detection_rule",
+            "schema": {"type": "object", "required": ["rule_name"]},
+            "category": "security_category",
+        })
+        assert created["name"] == "detection_rule" and created["status"] == "draft"
+        sent = api.last_body_for("POST", "/api/custom-types")
+        assert sent["schema"] == {"type": "object", "required": ["rule_name"]}  # alias, not json_schema
+        assert sent["status"] == "draft" and sent["category"] == "security_category"
+
+        # guards: unknown category / bad status never reach upstream
+        with pytest.raises(ToolError, match="Unknown category"):
+            await client.call_tool("create_custom_type", {"name": "x", "schema": {}, "category": "infrastructure_category"})
+        with pytest.raises(ToolError, match="status must be"):
+            await client.call_tool("create_custom_type", {"name": "x", "schema": {}, "status": "live"})
+
+        updated = await call(client, "update_custom_type", {"custom_type_id": "ct1", "status": "published"})
+        assert updated["status"] == "published"
+        sent = api.last_body_for("PUT", "/api/custom-types/ct1")
+        assert sent == {"status": "published"}  # partial body, only changed fields
+        with pytest.raises(ToolError, match="at least one field"):
+            await client.call_tool("update_custom_type", {"custom_type_id": "ct1"})
+
+        bad = await call(client, "validate_custom_type", {"custom_type_id": "ct1", "payload": {"purpose": "dmz"}})
+        assert bad["valid"] is False and "zone_name" in bad["errors"][0]
+        good = await call(client, "validate_custom_type", {"custom_type_id": "ct1", "payload": {"zone_name": "DMZ"}})
+        assert good["valid"] is True
+
+        out = await call(client, "delete_custom_type", {"custom_type_id": "ct1"})
+        assert out == {"status": "custom type deleted", "custom_type_id": "ct1"}
+        assert api.last_body_for("DELETE", "/api/custom-types/ct1") is None  # no body
 
 
 async def test_delete_investigation_and_sketch_handle_204(mock_server):

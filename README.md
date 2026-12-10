@@ -3,7 +3,7 @@
 MCP-Server für die OSINT-Plattform [Flowsint](https://github.com/flowsint/flowsint) —
 IOC-Anreicherung (IP → ASN/CIDR/Reverse-DNS, Domain → Subdomains/WHOIS,
 Email → Breaches) über eine schlanke, handgeschriebene Tool-Oberfläche
-(19 Tools statt 1:1-API-Kopie).
+(24 Tools statt 1:1-API-Kopie).
 
 Endpunkte und Payload-Formate sind gegen den Upstream-Quellcode verifiziert
 (`flowsint-api/app/api/routes/`, Graph-Typen in `flowsint-core`,
@@ -73,6 +73,9 @@ zusätzlich den echten Login.
 | `delete_sketch` | **destruktiv/permanent**: Sketch inkl. Graph löschen |
 | `add_node` | IOC-Knoten anlegen; `node_type` = kanonischer Lowercase-Key (`ip`, `domain`, …), validiert gegen die Typ-Registry; Pflichtfelder werden aus `value` gefüllt bzw. eingefordert (fehlende Pflichtfelder sprengen sonst den ganzen Sketch) |
 | `list_node_types` | kanonische Node-Typen inkl. Custom-Types + Pflichtfelder (Ontologie via `GET /api/types`) |
+| `list_custom_types` / `create_custom_type` / `update_custom_type` | Custom-Types verwalten (JSON-Schema; draft→published schaltet Typ frei; `category`-Guard gegen unsichtbare Typen) |
+| `delete_custom_type` | **destruktiv**: Custom-Type löschen (hart, 204) — Nodes des Typs deserialisieren dann nicht mehr, vorher migrieren/archivieren |
+| `validate_custom_type` | Payload-Trockenlauf gegen bestehenden Custom-Type (`{valid, errors}`) |
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
 | `update_node` | Node-Felder merge-update (`note`, `nodeColor`, Position, `nodeProperties`-Reparatur) |
 | `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
