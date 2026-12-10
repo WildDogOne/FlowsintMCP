@@ -1,0 +1,33 @@
+[project]
+name = "flowsint-mcp"
+version = "0.1.0"
+description = "MCP server for Flowsint (OSINT investigations: sketches, IOC graph, enrichers, flows), built on FastMCP over Flowsint's FastAPI REST API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "fastmcp>=4.0",
+    "httpx2",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+flowsint-mcp = "flowsint_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flowsint_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

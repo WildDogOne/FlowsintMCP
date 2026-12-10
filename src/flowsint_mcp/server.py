@@ -1,0 +1,356 @@
+"""Builds and runs the Flowsint MCP server.
+
+Thin hand-written tool surface (12 tools) over Flowsint's FastAPI REST API —
+deliberately not a 1:1 API copy. Endpoint payloads were verified against the
+upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
+flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
+objects (nodeType/nodeLabel/nodeProperties); enricher/flow launches take
+{node_ids, sketch_id, params?} and return a Celery task id.
+
+The server starts fine without a reachable Flowsint instance; the HTTP client
+is built lazily on the first tool call from FLOWSINT_BASE_URL /
+FLOWSINT_USERNAME / FLOWSINT_PASSWORD (see .env.example).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+from fastmcp import FastMCP
+
+from .client import FlowsintClient, FlowsintError, build_flowsint_client
+
+# Primary property per Flowsint node type (verified against flowsint-types).
+# add_node() puts `value` into this property unless `properties` overrides it.
+PRIMARY_FIELDS: Dict[str, str] = {
+    "Domain": "domain",
+    "Ip": "address",
+    "Email": "email",
+    "Website": "url",
+    "Organization": "name",
+    "Individual": "full_name",
+    "Username": "value",
+    "Phone": "number",
+    "Phrase": "text",
+    "ASN": "asn_str",
+    "CIDR": "network",
+    "DNSRecord": "value",
+}
+
+# Long-running (Celery-dispatching) calls get a more generous timeout.
+LAUNCH_TIMEOUT = 120.0
+
+MAX_GRAPH_NODES = 150
+MAX_GRAPH_EDGES = 400
+MAX_TEXT = 400  # truncation for free-text fields in list views
+
+INSTRUCTIONS = """\
+Flowsint is an OSINT investigation platform: investigations contain sketches;
+sketches contain a graph of IOC nodes (Domain, Ip, Email, …) connected by
+relations. Enrichers and flows query external data sources and write results
+into the sketch graph. Typical IOC triage: create_investigation ->
+create_sketch -> add_node -> launch_enricher -> get_sketch_logs -> get_graph.
+WARNING: launch_enricher and run_flow cause outbound requests to
+third-party/target infrastructure (OPSEC-sensitive). Node/edge lists are
+compacted; `count` shows the real size when `truncated` is true.
+"""
+
+
+def _truncate(text: Any, limit: int = MAX_TEXT) -> Any:
+    if isinstance(text, str) and len(text) > limit:
+        return text[:limit] + "…[truncated]"
+    return text
+
+
+def _pick(item: Dict[str, Any], keys: List[str]) -> Dict[str, Any]:
+    return {k: _truncate(item.get(k)) for k in keys if item.get(k) is not None}
+
+
+def _cap(items: Any, limit: int) -> Any:
+    """Wrap a list in a compact envelope so agent context never explodes."""
+    if not isinstance(items, list):
+        return items
+    return {
+        "count": len(items),
+        "truncated": len(items) > limit,
+        "items": items[:limit],
+    }
+
+
+mcp = FastMCP("flowsint", instructions=INSTRUCTIONS)
+
+_client: Optional[FlowsintClient] = None
+
+
+def _get_client() -> FlowsintClient:
+    """Lazy shared client so the server starts without credentials."""
+    global _client
+    if _client is None:
+        _client = build_flowsint_client()
+    return _client
+
+
+# -- auth / connection -------------------------------------------------------
+
+
+@mcp.tool()
+def whoami() -> Dict[str, Any]:
+    """Check the Flowsint connection and show the logged-in account.
+
+    Performs login if needed and returns the profile from GET /api/auth/me.
+    Use this first to verify FLOWSINT_BASE_URL and credentials are correct.
+    """
+    me = _get_client().get("/api/auth/me")
+    if isinstance(me, dict):
+        return _pick(me, ["id", "email", "username", "name", "created_at"])
+    return {"profile": me}
+
+
+# -- investigations ----------------------------------------------------------
+
+
+@mcp.tool()
+def list_investigations() -> Dict[str, Any]:
+    """List investigations the account can access (id, name, role, status)."""
+    data = _get_client().get("/api/investigations")
+    items = [_pick(x, ["id", "name", "description", "status", "current_user_role", "updated_at"]) for x in data]
+    return _cap(items, 50)
+
+
+@mcp.tool()
+def create_investigation(name: str, description: str = "") -> Dict[str, Any]:
+    """Create a new investigation. Returns its id, needed for create_sketch."""
+    return _pick(
+        _get_client().post("/api/investigations/create", json={"name": name, "description": description}),
+        ["id", "name", "description", "status", "current_user_role"],
+    )
+
+
+# -- sketches ----------------------------------------------------------------
+
+
+@mcp.tool()
+def list_sketches(investigation_id: Optional[str] = None) -> Dict[str, Any]:
+    """List sketches, optionally only those of one investigation."""
+    client = _get_client()
+    if investigation_id:
+        data = client.get(f"/api/investigations/{investigation_id}/sketches")
+    else:
+        data = client.get("/api/sketches")
+    items = [_pick(x, ["id", "title", "description", "investigation_id", "updated_at"]) for x in data]
+    return _cap(items, 50)
+
+
+@mcp.tool()
+def create_sketch(title: str, investigation_id: str, description: str = "") -> Dict[str, Any]:
+    """Create a sketch (graph workspace) inside an investigation.
+
+    investigation_id must come from list_investigations or create_investigation.
+    """
+    return _pick(
+        _get_client().post(
+            "/api/sketches/create",
+            json={"title": title, "description": description, "investigation_id": investigation_id},
+        ),
+        ["id", "title", "description", "investigation_id"],
+    )
+
+
+# -- graph --------------------------------------------------------------------
+
+
+@mcp.tool()
+def add_node(
+    sketch_id: str,
+    node_type: str,
+    value: str,
+    properties: Optional[Dict[str, Any]] = None,
+    node_id: Optional[str] = None,
+    x: float = 100.0,
+    y: float = 100.0,
+) -> Dict[str, Any]:
+    """Add an entity node (IOC) to a sketch graph.
+
+    node_type is a Flowsint type name, e.g. Domain, Ip, Email, Website,
+    Organization, Username, ASN, CIDR, DNSRecord, Phrase. `value` is stored in
+    the type's primary field (Domain->domain, Ip->address, Email->email,
+    Website->url, ASN->asn_str, CIDR->network, …). Pass `properties` to set or
+    override any additional fields. Returns the created node incl. its id,
+    which you need for add_relation and launch_enricher.
+    """
+    props: Dict[str, Any] = dict(properties or {})
+    primary = PRIMARY_FIELDS.get(node_type)
+    if primary and primary not in props:
+        props[primary] = value
+    elif not primary and not props:
+        raise FlowsintError(
+            f"Unknown node_type {node_type!r}: pass an explicit `properties` dict "
+            f"for it. Known types with implicit primary field: {sorted(PRIMARY_FIELDS)}."
+        )
+    payload: Dict[str, Any] = {
+        "nodeLabel": value,
+        "nodeType": node_type,
+        "nodeProperties": props,
+        "nodeMetadata": {},
+        "x": x,
+        "y": y,
+    }
+    if node_id is not None:
+        payload["id"] = node_id
+    return _get_client().post(f"/api/sketches/{sketch_id}/nodes/add", json=payload)
+
+
+@mcp.tool()
+def add_relation(
+    sketch_id: str,
+    source_id: str,
+    target_id: str,
+    label: str = "RELATED_TO",
+    relation_type: str = "one-way",
+) -> Dict[str, Any]:
+    """Connect two existing nodes in a sketch.
+
+    source_id/target_id are node ids from add_node or get_graph.
+    relation_type: "one-way" or "two-way". label is free text
+    (e.g. "RESOLVES_TO", "HOSTS", "OWNED_BY").
+    """
+    if relation_type not in ("one-way", "two-way"):
+        raise FlowsintError(f'relation_type must be "one-way" or "two-way", got {relation_type!r}.')
+    return _get_client().post(
+        f"/api/sketches/{sketch_id}/relations/add",
+        json={"source": source_id, "target": target_id, "type": relation_type, "label": label},
+    )
+
+
+@mcp.tool()
+def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any]:
+    """Read a sketch graph in compact form: nodes (id/label/type) and edges
+    (id/source/target/label). Set include_properties=true for full node data.
+
+    Large graphs are truncated; `count` shows the real size.
+    """
+    data = _get_client().get(f"/api/sketches/{sketch_id}/graph")
+    if not isinstance(data, dict):
+        return _cap(data, MAX_GRAPH_NODES)
+    nodes = data.get("nodes") or []
+    edges = data.get("edges") or []
+    node_view = [
+        _pick(n, ["id", "nodeLabel", "nodeType", "nodeProperties"] if include_properties else ["id", "nodeLabel", "nodeType"])
+        for n in nodes
+    ]
+    edge_view = [_pick(e, ["id", "source", "target", "label"]) for e in edges]
+    return {
+        "node_count": len(node_view),
+        "edge_count": len(edge_view),
+        "nodes_truncated": len(node_view) > MAX_GRAPH_NODES,
+        "edges_truncated": len(edge_view) > MAX_GRAPH_EDGES,
+        "nodes": node_view[:MAX_GRAPH_NODES],
+        "edges": edge_view[:MAX_GRAPH_EDGES],
+    }
+
+
+# -- enrichers / flows ---------------------------------------------------------
+
+
+@mcp.tool()
+def list_enrichers(category: Optional[str] = None) -> Dict[str, Any]:
+    """List available enrichers: name, category, description, inputs/outputs.
+
+    Use the `name` for launch_enricher. Optional category filter.
+    """
+    client = _get_client()
+    params = {"category": category} if category else None
+    data = client.get("/api/enrichers", params=params)
+    items = [_pick(x, ["name", "category", "description", "inputs", "outputs", "required_params"]) for x in data]
+    return _cap(items, 100)
+
+
+@mcp.tool()
+def launch_enricher(
+    enricher_name: str,
+    sketch_id: str,
+    node_ids: List[str],
+    params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run an enricher on specific nodes of a sketch. Returns a task id.
+
+    COSTLY / OPSEC-SENSITIVE: the enricher performs OUTBOUND requests to
+    third-party and target-controlled infrastructure (DNS lookups, WHOIS,
+    HTTP fetches, breach APIs). The queried party may log the request source.
+    Only run this when actively investigating and after considering
+    operational security. Results are written into the sketch graph;
+    follow up with get_sketch_logs and get_graph.
+
+    enricher_name comes from list_enrichers; node_ids from add_node/get_graph;
+    params are the enricher-specific parameters shown by list_enrichers.
+    """
+    if not node_ids:
+        raise FlowsintError("node_ids must not be empty — pick at least one node from get_graph/add_node.")
+    return _get_client().post(
+        f"/api/enrichers/{enricher_name}/launch",
+        json={"node_ids": node_ids, "sketch_id": sketch_id, "params": params or {}},
+        timeout=LAUNCH_TIMEOUT,
+    )
+
+
+@mcp.tool()
+def run_flow(
+    sketch_id: str,
+    flow_id: Optional[str] = None,
+    node_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Launch a saved enrichment flow on nodes of a sketch, or list flows.
+
+    COSTLY / OPSEC-SENSITIVE: flows chain multiple enrichers and perform
+    OUTBOUND requests to third-party and target-controlled infrastructure.
+    Consider operational security before launching.
+
+    Without flow_id this lists available flows (id, name, description) so you
+    can pick one. With flow_id (+ node_ids) it launches the flow and returns
+    a task id; watch progress via get_sketch_logs.
+    """
+    client = _get_client()
+    if not flow_id:
+        data = client.get("/api/flows")
+        items = [_pick(x, ["id", "name", "description", "category"]) for x in data]
+        return {"note": "Pass flow_id (and node_ids) to launch one of these.", **_cap(items, 50)}
+    if not node_ids:
+        raise FlowsintError("node_ids must not be empty when launching a flow — get ids from get_graph/add_node.")
+    return client.post(
+        f"/api/flows/{flow_id}/launch",
+        json={"node_ids": node_ids, "sketch_id": sketch_id},
+        timeout=LAUNCH_TIMEOUT,
+    )
+
+
+@mcp.tool()
+def get_sketch_logs(sketch_id: str, limit: int = 50) -> Dict[str, Any]:
+    """Read recent enricher/flow log entries for a sketch (newest work first).
+
+    Use this after launch_enricher/run_flow to see progress, findings and errors.
+    """
+    effective_limit = max(1, min(limit, 200))
+    data = _get_client().get(
+        f"/api/events/sketch/{sketch_id}/logs", params={"limit": effective_limit}
+    )
+    if not isinstance(data, list):
+        return _cap(data, effective_limit)
+    items = [
+        _pick(x, ["id", "created_at", "timestamp", "level", "event_type", "enricher_name", "message", "status"])
+        for x in data
+    ]
+    return _cap(items, effective_limit)
+
+
+def build_server() -> FastMCP:
+    load_dotenv()  # picks up .env in the current working directory, if present
+    return mcp
+
+
+def main() -> None:
+    build_server().run()  # stdio transport by default - agent clients spawn this as a subprocess
+
+
+if __name__ == "__main__":
+    main()
