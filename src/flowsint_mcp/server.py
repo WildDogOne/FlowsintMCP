@@ -1,6 +1,6 @@
 """Builds and runs the Flowsint MCP server.
 
-Thin hand-written tool surface (15 tools) over Flowsint's FastAPI REST API —
+Thin hand-written tool surface (18 tools) over Flowsint's FastAPI REST API —
 deliberately not a 1:1 API copy. Endpoint payloads were verified against the
 upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
 flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
@@ -23,21 +23,23 @@ from mcp.types import ToolAnnotations
 
 from .client import FlowsintClient, FlowsintError, build_flowsint_client
 
-# Primary property per Flowsint node type (verified against flowsint-types).
-# add_node() puts `value` into this property unless `properties` overrides it.
+# Primary property per Flowsint node type, keyed by the CANONICAL lowercase
+# registry key (upstream stores nodeType as the lowercased Pydantic class
+# name — see GET /api/types and TYPE_REGISTRY). add_node() puts `value` into
+# this property unless `properties` overrides it.
 PRIMARY_FIELDS: Dict[str, str] = {
-    "Domain": "domain",
-    "Ip": "address",
-    "Email": "email",
-    "Website": "url",
-    "Organization": "name",
-    "Individual": "full_name",
-    "Username": "value",
-    "Phone": "number",
-    "Phrase": "text",
-    "ASN": "asn_str",
-    "CIDR": "network",
-    "DNSRecord": "value",
+    "domain": "domain",
+    "ip": "address",
+    "email": "email",
+    "website": "url",
+    "organization": "name",
+    "individual": "full_name",
+    "username": "value",
+    "phone": "number",
+    "phrase": "text",
+    "asn": "asn_str",
+    "cidr": "network",
+    "dnsrecord": "value",
 }
 
 # Long-running (Celery-dispatching) calls get a more generous timeout.
@@ -49,16 +51,19 @@ MAX_TEXT = 400  # truncation for free-text fields in list views
 
 INSTRUCTIONS = """\
 Flowsint is an OSINT investigation platform: investigations contain sketches;
-sketches contain a graph of IOC nodes (Domain, Ip, Email, …) connected by
+sketches contain a graph of IOC nodes (ip, domain, email, …) connected by
 relations. Enrichers and flows query external data sources and write results
 into the sketch graph. Typical IOC triage: create_investigation ->
 create_sketch -> add_node -> launch_enricher -> get_scan_status ->
 get_sketch_logs -> get_graph.
 WARNING: launch_enricher and run_flow cause outbound requests to
-third-party/target infrastructure (OPSEC-sensitive). delete_nodes and
-delete_relations are DESTRUCTIVE and permanent. Node/edge lists are
+third-party/target infrastructure (OPSEC-sensitive). delete_investigation
+and delete_sketch are DESTRUCTIVE and permanent; delete_nodes and
+delete_relations are soft deletes. Node/edge lists are
 compacted; `count` shows the real size when `truncated` is true.
 Investigations and sketches both take their display field as `name`. Node
+types are canonical lowercase registry keys (`ip`, `domain`, … — see
+list_node_types), NOT the PascalCase enricher categories. Node
 ids are Neo4j element ids, only stable for the current graph — re-read
 get_graph after enricher runs. Scan status COMPLETED does not imply enricher
 success — check get_sketch_logs for FAILED events.
@@ -108,6 +113,10 @@ mcp = FastMCP("flowsint", instructions=INSTRUCTIONS)
 
 _client: Optional[FlowsintClient] = None
 
+# Canonical node-type keys from GET /api/types (lowercase registry keys,
+# custom types included); fetched once and cached for the process lifetime.
+_TYPE_KEYS: Optional[Dict[str, str]] = None
+
 
 def _get_client() -> FlowsintClient:
     """Lazy shared client so the server starts without credentials."""
@@ -115,6 +124,26 @@ def _get_client() -> FlowsintClient:
     if _client is None:
         _client = build_flowsint_client()
     return _client
+
+
+def _node_type_keys(refresh: bool = False) -> Dict[str, str]:
+    """Canonical node-type keys (key -> label) from the live type registry.
+
+    Only a non-empty registry is cached; an empty/malformed answer yields {}
+    (callers fall back) so it can never poison the cache for the process.
+    """
+    global _TYPE_KEYS
+    if _TYPE_KEYS is None or refresh:
+        client = _get_client()
+        leaves = client.get("/api/types", params={"flat": "true"})
+        fetched = {
+            str(x["key"]): str(x.get("label", x["key"]))
+            for x in (leaves if isinstance(leaves, list) else [])
+            if isinstance(x, dict) and x.get("key")
+        }
+        if fetched:
+            _TYPE_KEYS = fetched
+    return _TYPE_KEYS or {}
 
 
 # -- auth / connection -------------------------------------------------------
@@ -159,6 +188,19 @@ def create_investigation(name: str, description: str = "") -> Dict[str, Any]:
     )
 
 
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
+def delete_investigation(investigation_id: str) -> Dict[str, Any]:
+    """DESTRUCTIVE: delete an investigation INCLUDING all its sketches,
+    analyses and graph data (permanent: Neo4j cleanup + DB cascade, not a
+    soft delete). Requires OWNER role, plain editor/admin is not enough.
+
+    investigation_id comes from list_investigations. Use sparingly; prefer
+    delete_nodes/delete_relations to clean up single sketches.
+    """
+    _get_client().request("DELETE", f"/api/investigations/{investigation_id}")
+    return {"status": "investigation deleted", "investigation_id": investigation_id}
+
+
 # -- sketches ----------------------------------------------------------------
 
 
@@ -192,6 +234,18 @@ def create_sketch(name: str, investigation_id: str, description: str = "") -> Di
     return _sketch_view(_pick(result, ["id", "title", "description", "investigation_id"]))
 
 
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
+def delete_sketch(sketch_id: str) -> Dict[str, Any]:
+    """DESTRUCTIVE: delete a sketch including its whole graph (permanent:
+    DB row cascade plus Neo4j graph cleanup).
+
+    sketch_id comes from list_sketches. The parent investigation stays.
+    Prefer delete_nodes/delete_relations to empty a sketch instead.
+    """
+    _get_client().request("DELETE", f"/api/sketches/{sketch_id}")
+    return {"status": "sketch deleted", "sketch_id": sketch_id}
+
+
 # -- graph --------------------------------------------------------------------
 
 
@@ -206,25 +260,52 @@ def add_node(
 ) -> Dict[str, Any]:
     """Add an entity node (IOC) to a sketch graph.
 
-    node_type is a Flowsint type name, e.g. Domain, Ip, Email, Website,
-    Organization, Username, ASN, CIDR, DNSRecord, Phrase. `value` is stored in
-    the type's primary field (Domain->domain, Ip->address, Email->email,
-    Website->url, ASN->asn_str, CIDR->network, …). Pass `properties` to set or
-    override any additional fields. Returns the created node incl. its id,
-    which you need for add_relation and launch_enricher.
+    node_type must be a canonical Flowsint type key — lowercase, e.g. ip,
+    domain, email, website, organization, username, asn, cidr, dnsrecord,
+    phrase (see list_node_types; PascalCase like Ip/Domain is auto-normalized,
+    unknown types are rejected with the valid list). Upstream stores the type
+    unvalidated, and the UI only renders icons for canonical keys — that is
+    why validation happens here. NOTE: enricher categories (list_enrichers)
+    are a DIFFERENT namespace (PascalCase) — do not mix them up.
+
+    `value` is stored in the type's primary field (domain->domain, ip->address,
+    email->email, website->url, asn->asn_str, cidr->network, …). Pass
+    `properties` to set or override additional fields — required for custom
+    types, whose primary field the wrapper cannot know. Returns the created
+    node incl. its id, which you need for add_relation and launch_enricher.
 
     Note: the backend assigns node ids itself (Neo4j element ids, format
     "4:<sketch-uuid>:<n>", MERGE on type+label+sketch); they are only stable
     for the current graph, so re-read get_graph after enricher runs or rebuilds.
+    Older graphs may still contain PascalCase nodes (e.g. "Ip") from before
+    this validation — MERGE matches on type+label, so adding the canonical
+    type for the same label creates a second node; delete_nodes the legacy one.
     """
+    canonical = node_type.strip().lower()
+    try:
+        valid = _node_type_keys()
+    except FlowsintError:
+        valid = {}
+    if not valid:
+        # Registry unreachable or empty — fall back to the built-in key set so
+        # common types still work (deliberately uncached: next call retries
+        # the live registry); anything else is rejected.
+        valid = {k: k for k in PRIMARY_FIELDS}
+    if canonical not in valid:
+        raise FlowsintError(
+            f"Unknown node_type {node_type!r}. Canonical keys are: "
+            f"{sorted(valid)}. Use list_node_types for the current registry "
+            "(custom types included); node types are lowercase, enricher "
+            "categories are a different namespace."
+        )
     props: Dict[str, Any] = dict(properties or {})
-    primary = PRIMARY_FIELDS.get(node_type)
+    primary = PRIMARY_FIELDS.get(canonical)
     if primary and primary not in props:
         props[primary] = value
     elif not primary and not props:
         raise FlowsintError(
-            f"Unknown node_type {node_type!r}: pass an explicit `properties` dict "
-            f"for it. Known types with implicit primary field: {sorted(PRIMARY_FIELDS)}."
+            f"node_type {canonical!r} has no known primary field (custom type?): "
+            "pass an explicit `properties` dict with at least its required field."
         )
     payload: Dict[str, Any] = {
         # GraphNode.id is a REQUIRED key in the upstream Pydantic model
@@ -232,13 +313,29 @@ def add_node(
         # Neo4j assigns the real element id via MERGE/elementId() regardless.
         "id": None,
         "nodeLabel": value,
-        "nodeType": node_type,
+        "nodeType": canonical,
         "nodeProperties": props,
         "nodeMetadata": {},
         "x": x,
         "y": y,
     }
     return _get_client().post(f"/api/sketches/{sketch_id}/nodes/add", json=payload)
+
+
+@mcp.tool()
+def list_node_types(refresh: bool = False) -> Dict[str, Any]:
+    """List canonical node types (the ontology for add_node's node_type).
+
+    Keys are the canonical lowercase types stored in the graph (ip, domain,
+    email, …) including published custom types; `label` is display-only.
+    Set refresh=true to re-read the registry (e.g. after adding a custom type).
+    """
+    keys = _node_type_keys(refresh=refresh)
+    items = [
+        {"key": k, "label": v, **({"primary_field": PRIMARY_FIELDS[k]} if k in PRIMARY_FIELDS else {})}
+        for k, v in sorted(keys.items())
+    ]
+    return _cap(items, 100)
 
 
 @mcp.tool()

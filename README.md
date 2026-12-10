@@ -3,7 +3,7 @@
 MCP-Server für die OSINT-Plattform [Flowsint](https://github.com/flowsint/flowsint) —
 IOC-Anreicherung (IP → ASN/CIDR/Reverse-DNS, Domain → Subdomains/WHOIS,
 Email → Breaches) über eine schlanke, handgeschriebene Tool-Oberfläche
-(15 Tools statt 1:1-API-Kopie).
+(18 Tools statt 1:1-API-Kopie).
 
 Endpunkte und Payload-Formate sind gegen den Upstream-Quellcode verifiziert
 (`flowsint-api/app/api/routes/`, Graph-Typen in `flowsint-core`,
@@ -68,8 +68,11 @@ zusätzlich den echten Login.
 |---|---|
 | `whoami` | Verbindung/Logind prüfen |
 | `list_investigations` / `create_investigation` | Investigations verwalten |
+| `delete_investigation` | **destruktiv/permanent**: Investigation inkl. aller Sketches löschen (nur Owner) |
 | `list_sketches` / `create_sketch` | Sketches (Graph-Arbeitsbereiche); Display-Feld `name` wie bei Investigations |
-| `add_node` | IOC-Knoten anlegen (Typ + value, z. B. `Domain`/`example.com`) |
+| `delete_sketch` | **destruktiv/permanent**: Sketch inkl. Graph löschen |
+| `add_node` | IOC-Knoten anlegen; `node_type` = kanonischer Lowercase-Key (`ip`, `domain`, …), validiert gegen die Typ-Registry |
+| `list_node_types` | kanonische Node-Typen inkl. Custom-Types (Ontologie via `GET /api/types`) |
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
 | `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
 | `get_graph` | Graph kompakt lesen (Nodes/Edges, getrimmt) |

@@ -21,9 +21,12 @@ EXPECTED_TOOLS = [
     "whoami",
     "list_investigations",
     "create_investigation",
+    "delete_investigation",
     "list_sketches",
     "create_sketch",
+    "delete_sketch",
     "add_node",
+    "list_node_types",
     "add_relation",
     "delete_nodes",
     "delete_relations",
@@ -41,6 +44,12 @@ class MockFlowsint:
 
     def __init__(self) -> None:
         self.requests: List[Tuple[str, str, Any]] = []
+        self.types_payload = [
+            {"id": "t1", "type": "Ip", "key": "ip", "label": "Ip", "label_key": "address", "fields": []},
+            {"id": "t2", "type": "Domain", "key": "domain", "label": "Domain", "label_key": "domain", "fields": []},
+            {"id": "t3", "type": "Email", "key": "email", "label": "Email", "label_key": "email", "fields": []},
+            {"id": "t4", "type": "Ticket", "key": "ticket", "label": "Ticket", "label_key": "number", "fields": []},
+        ]
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         path, method = request.url.path, request.method
@@ -56,12 +65,19 @@ class MockFlowsint:
             return resp([{"id": "inv1", "name": "Incident X", "status": "open", "current_user_role": "owner", "description": "d" * 900}])
         if path == "/api/investigations/create":
             return resp({"id": "inv1", "name": body["name"], "description": body["description"]})
+        if path == "/api/investigations/inv1" and method == "DELETE":
+            return httpx2.Response(204, request=request)
         if path == "/api/investigations/inv1/sketches":
             return resp([{"id": "sk1", "title": "Triage", "investigation_id": "inv1"}])
         if path == "/api/sketches":
             return resp([{"id": "sk1", "title": "Triage", "investigation_id": "inv1"}])
         if path == "/api/sketches/create":
             return resp({"id": "sk1", "title": body["title"], "investigation_id": body["investigation_id"]})
+        if path == "/api/sketches/sk1" and method == "DELETE":
+            return httpx2.Response(204, request=request)
+        if path == "/api/types" and method == "GET":
+            assert request.url.params["flat"] == "true"
+            return resp(self.types_payload)
         if path == "/api/sketches/sk1/nodes/add":
             return resp({**body, "id": "n1"})
         if path == "/api/sketches/sk1/relations/add":
@@ -120,6 +136,7 @@ def mock_server(monkeypatch: pytest.MonkeyPatch) -> Tuple[Any, MockFlowsint]:
         transport=transport,
     ))
     monkeypatch.setattr(server_module, "_client", None)
+    monkeypatch.setattr(server_module, "_TYPE_KEYS", None)
     yield server_module.build_server(), api
 
 
@@ -139,9 +156,13 @@ async def test_tool_surface_is_complete(mock_server):
         assert "OPSEC" in by_name["run_flow"].description
         assert "DESTRUCTIVE" in by_name["delete_nodes"].description
         assert "DESTRUCTIVE" in by_name["delete_relations"].description
+        assert "DESTRUCTIVE" in by_name["delete_investigation"].description
+        assert "DESTRUCTIVE" in by_name["delete_sketch"].description
         # machine-readable destructive signal for clients, not just prose
         assert by_name["delete_nodes"].annotations.destructive_hint is True
         assert by_name["delete_relations"].annotations.destructive_hint is True
+        assert by_name["delete_investigation"].annotations.destructive_hint is True
+        assert by_name["delete_sketch"].annotations.destructive_hint is True
 
 
 async def test_whoami_strips_sensitive_fields(mock_server):
@@ -173,14 +194,22 @@ async def test_add_node_maps_primary_field(mock_server):
         node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "Ip", "value": "1.2.3.4"})
         assert node["id"] == "n1"
         sent = api.requests[-1][2]
-        assert sent["nodeType"] == "Ip"
+        assert sent["nodeType"] == "ip"  # PascalCase auto-normalized to canonical key
         assert sent["nodeProperties"] == {"address": "1.2.3.4"}
         assert sent["nodeLabel"] == "1.2.3.4"
         assert sent["id"] is None  # required key, nullable — Neo4j assigns the real element id
 
-        # custom type without primary field requires explicit properties
-        with pytest.raises(ToolError, match="explicit `properties`"):
+        # unknown type rejected against the live registry, with the valid list
+        with pytest.raises(ToolError, match="Canonical keys are") as exc:
             await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "Weird", "value": "x"})
+        assert "'ip'" in str(exc.value) and "'ticket'" in str(exc.value)
+
+        # custom registry type without known primary field needs explicit properties
+        with pytest.raises(ToolError, match="primary field"):
+            await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1"})
+        node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1", "properties": {"number": "T-1"}})
+        assert api.requests[-1][2]["nodeType"] == "ticket"
+        assert api.requests[-1][2]["nodeProperties"] == {"number": "T-1"}
 
         await client.call_tool("add_relation", {"sketch_id": "sk1", "source_id": "n1", "target_id": "n2", "label": "BELONGS_TO"})
         sent = api.requests[-1][2]
@@ -188,6 +217,39 @@ async def test_add_node_maps_primary_field(mock_server):
 
         with pytest.raises(ToolError, match="one-way"):
             await client.call_tool("add_relation", {"sketch_id": "sk1", "source_id": "n1", "target_id": "n2", "relation_type": "sideways"})
+
+
+async def test_empty_registry_falls_back_to_builtin_keys(mock_server):
+    server, api = mock_server
+    api.types_payload = []  # malformed/empty registry answer must not poison validation
+    async with Client(server) as client:
+        node = await call(client, "add_node", {"sketch_id": "sk1", "node_type": "Ip", "value": "1.2.3.4"})
+        assert api.requests[-1][2]["nodeType"] == "ip"  # built-in fallback keys work
+        with pytest.raises(ToolError, match="Canonical keys are"):
+            await client.call_tool("add_node", {"sketch_id": "sk1", "node_type": "ticket", "value": "T-1"})
+
+
+async def test_list_node_types(mock_server):
+    server, _ = mock_server
+    async with Client(server) as client:
+        types = await call(client, "list_node_types", {})
+        keys = {i["key"] for i in types["items"]}
+        assert {"ip", "domain", "email", "ticket"} <= keys
+        ip = next(i for i in types["items"] if i["key"] == "ip")
+        assert ip["primary_field"] == "address"
+        assert "primary_field" not in next(i for i in types["items"] if i["key"] == "ticket")
+
+
+async def test_delete_investigation_and_sketch_handle_204(mock_server):
+    server, api = mock_server
+    async with Client(server) as client:
+        out = await call(client, "delete_investigation", {"investigation_id": "inv1"})
+        assert out == {"status": "investigation deleted", "investigation_id": "inv1"}
+        assert api.requests[-1][:2] == ("DELETE", "/api/investigations/inv1")
+
+        out = await call(client, "delete_sketch", {"sketch_id": "sk1"})
+        assert out == {"status": "sketch deleted", "sketch_id": "sk1"}
+        assert api.requests[-1][:2] == ("DELETE", "/api/sketches/sk1")
 
 
 async def test_delete_tools_send_element_id_bodies(mock_server):
