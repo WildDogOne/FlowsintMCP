@@ -30,6 +30,7 @@ EXPECTED_TOOLS = [
     "launch_enricher",
     "run_flow",
     "get_sketch_logs",
+    "get_scan_status",
 ]
 
 
@@ -65,23 +66,39 @@ class MockFlowsint:
             return resp({**body, "id": "e1"})
         if path == "/api/sketches/sk1/graph":
             return resp({
-                "nodes": [
+                # upstream get_graph returns {"nds": ..., "rls": ...}
+                "nds": [
                     {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeProperties": {"address": "1.2.3.4", "isp": "x"}, "x": 1, "y": 2},
                     {"id": "n2", "nodeLabel": "AS15169", "nodeType": "ASN", "nodeProperties": {"asn_str": "AS15169"}},
                 ],
-                "edges": [{"id": "e1", "source": "n1", "target": "n2", "label": "BELONGS_TO", "weight": 1}],
+                "rls": [{"id": "e1", "source": "n1", "target": "n2", "label": "BELONGS_TO", "weight": 1}],
             })
         if path == "/api/enrichers":
-            return resp([{"name": "IpToASNEnricher", "category": "ip", "description": "ip->asn", "inputs": ["Ip"], "outputs": ["ASN"]}])
+            return resp([
+                {"name": "IpToASNEnricher", "category": "Ip", "description": "ip->asn", "inputs": ["Ip"], "outputs": ["ASN"]},
+                {"name": "ip_to_dummy_domains", "category": "IP", "description": "test transform", "inputs": ["Ip"], "outputs": ["Domain"]},
+            ])
         if path == "/api/enrichers/IpToASNEnricher/launch":
             return resp({"id": "task-42"})
         if path == "/api/flows":
             return resp([{"id": "f1", "name": "IP triage", "description": "asn+cidr+rdns"}])
         if path == "/api/flows/f1/launch":
             return resp({"id": "task-43"})
+        if path == "/api/scans/task-42":
+            return resp({"id": "task-42", "sketch_id": "sk1", "status": "COMPLETED"})
+        if path == "/api/scans/sketch/sk1":
+            return resp([{"id": "task-42", "sketch_id": "sk1", "status": "RUNNING"}])
         if path == "/api/events/sketch/sk1/logs":
             assert request.url.params["limit"] == "5"
-            return resp([{"id": "l1", "level": "info", "message": "enricher done", "enricher_name": "IpToASNEnricher"}])
+            return resp([
+                {
+                    "id": "l1",
+                    "sketch_id": "sk1",
+                    "type": "SUCCESS",
+                    "payload": {"enricher_name": "IpToASNEnricher", "message": "enricher done", "result": {"asn": "AS15169"}},
+                    "created_at": "2026-12-10T10:00:00",
+                }
+            ])
         return httpx2.Response(404, json={"detail": f"no route {path}"}, request=request)
 
 
@@ -146,7 +163,7 @@ async def test_add_node_maps_primary_field(mock_server):
         assert sent["nodeType"] == "Ip"
         assert sent["nodeProperties"] == {"address": "1.2.3.4"}
         assert sent["nodeLabel"] == "1.2.3.4"
-        assert "id" not in sent  # optional key omitted, not sent as null
+        assert sent["id"] is None  # required key, nullable — Neo4j assigns the real element id
 
         # custom type without primary field requires explicit properties
         with pytest.raises(ToolError, match="explicit `properties`"):
@@ -192,9 +209,39 @@ async def test_list_enrichers_and_logs(mock_server):
     server, _ = mock_server
     async with Client(server) as client:
         enr = await call(client, "list_enrichers", {})
-        assert enr["items"][0]["name"] == "IpToASNEnricher"
+        assert enr["count"] == 2
+        dummy = next(i for i in enr["items"] if i["name"] == "ip_to_dummy_domains")
+        assert dummy["test_artifact"] is True
+
+        # category filter is case-insensitive: "IP" must match the "Ip"-cased entry too
+        enr = await call(client, "list_enrichers", {"category": "IP"})
+        assert {i["name"] for i in enr["items"]} == {"IpToASNEnricher", "ip_to_dummy_domains"}
+
         logs = await call(client, "get_sketch_logs", {"sketch_id": "sk1", "limit": 5})
-        assert logs["items"][0]["enricher_name"] == "IpToASNEnricher"
+        entry = logs["items"][0]
+        assert entry["type"] == "SUCCESS"
+        assert entry["payload"]["enricher_name"] == "IpToASNEnricher"
+
+
+def test_truncate_any_caps_large_payloads():
+    from flowsint_mcp.server import _truncate_any
+
+    big = {"data": "x" * 1000}
+    out = _truncate_any(big)
+    assert set(out) == {"truncated"} and len(out["truncated"]) <= 410
+    assert _truncate_any("y" * 500).endswith("[truncated]")
+    assert _truncate_any({"small": 1}) == {"small": 1}
+
+
+async def test_get_scan_status(mock_server):
+    server, _ = mock_server
+    async with Client(server) as client:
+        status = await call(client, "get_scan_status", {"scan_id": "task-42"})
+        assert status == {"id": "task-42", "sketch_id": "sk1", "status": "COMPLETED"}
+        scans = await call(client, "get_scan_status", {"sketch_id": "sk1"})
+        assert scans["items"][0]["status"] == "RUNNING"
+        with pytest.raises(ToolError, match="Pass scan_id"):
+            await client.call_tool("get_scan_status", {})
 
 
 async def test_api_errors_surface_as_tool_errors(mock_server):

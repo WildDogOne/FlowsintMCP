@@ -1,6 +1,6 @@
 """Builds and runs the Flowsint MCP server.
 
-Thin hand-written tool surface (12 tools) over Flowsint's FastAPI REST API —
+Thin hand-written tool surface (13 tools) over Flowsint's FastAPI REST API —
 deliberately not a 1:1 API copy. Endpoint payloads were verified against the
 upstream source (flowsint-api/app/api/routes/, flowsint-core graph types,
 flowsint-types): auth is OAuth2 password-form -> JWT; nodes are GraphNode
@@ -14,6 +14,7 @@ FLOWSINT_USERNAME / FLOWSINT_PASSWORD (see .env.example).
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -50,10 +51,13 @@ Flowsint is an OSINT investigation platform: investigations contain sketches;
 sketches contain a graph of IOC nodes (Domain, Ip, Email, …) connected by
 relations. Enrichers and flows query external data sources and write results
 into the sketch graph. Typical IOC triage: create_investigation ->
-create_sketch -> add_node -> launch_enricher -> get_sketch_logs -> get_graph.
+create_sketch -> add_node -> launch_enricher -> get_scan_status ->
+get_sketch_logs -> get_graph.
 WARNING: launch_enricher and run_flow cause outbound requests to
 third-party/target infrastructure (OPSEC-sensitive). Node/edge lists are
 compacted; `count` shows the real size when `truncated` is true.
+Investigations use `name`, sketches use `title`. Node ids are Neo4j element
+ids, only stable for the current graph — re-read get_graph after enricher runs.
 """
 
 
@@ -61,6 +65,17 @@ def _truncate(text: Any, limit: int = MAX_TEXT) -> Any:
     if isinstance(text, str) and len(text) > limit:
         return text[:limit] + "…[truncated]"
     return text
+
+
+def _truncate_any(value: Any, limit: int = MAX_TEXT) -> Any:
+    """Truncate any value so dict/list log payloads can't blow up context."""
+    if isinstance(value, (dict, list)):
+        dumped = json.dumps(value, ensure_ascii=False)
+        if len(dumped) > limit:
+            return {"truncated": dumped[:limit] + "…"}
+    elif isinstance(value, str) and len(value) > limit:
+        return value[:limit] + "…[truncated]"
+    return value
 
 
 def _pick(item: Dict[str, Any], keys: List[str]) -> Dict[str, Any]:
@@ -100,6 +115,8 @@ def whoami() -> Dict[str, Any]:
 
     Performs login if needed and returns the profile from GET /api/auth/me.
     Use this first to verify FLOWSINT_BASE_URL and credentials are correct.
+    FLOWSINT_USERNAME must be the account's registration EMAIL (the API
+    authenticates against Profile.email, not a username).
     """
     me = _get_client().get("/api/auth/me")
     if isinstance(me, dict):
@@ -112,7 +129,10 @@ def whoami() -> Dict[str, Any]:
 
 @mcp.tool()
 def list_investigations() -> Dict[str, Any]:
-    """List investigations the account can access (id, name, role, status)."""
+    """List investigations the account can access (id, name, role, status).
+
+    Note: investigations are keyed by `name`; sketches by `title`.
+    """
     data = _get_client().get("/api/investigations")
     items = [_pick(x, ["id", "name", "description", "status", "current_user_role", "updated_at"]) for x in data]
     return _cap(items, 50)
@@ -120,7 +140,11 @@ def list_investigations() -> Dict[str, Any]:
 
 @mcp.tool()
 def create_investigation(name: str, description: str = "") -> Dict[str, Any]:
-    """Create a new investigation. Returns its id, needed for create_sketch."""
+    """Create a new investigation. Returns its id, needed for create_sketch.
+
+    Investigations take `name` here; create_sketch takes `title` (matches the
+    upstream API).
+    """
     return _pick(
         _get_client().post("/api/investigations/create", json={"name": name, "description": description}),
         ["id", "name", "description", "status", "current_user_role"],
@@ -147,6 +171,7 @@ def create_sketch(title: str, investigation_id: str, description: str = "") -> D
     """Create a sketch (graph workspace) inside an investigation.
 
     investigation_id must come from list_investigations or create_investigation.
+    The sketch's display field is `title` (investigations use `name`).
     """
     return _pick(
         _get_client().post(
@@ -166,7 +191,6 @@ def add_node(
     node_type: str,
     value: str,
     properties: Optional[Dict[str, Any]] = None,
-    node_id: Optional[str] = None,
     x: float = 100.0,
     y: float = 100.0,
 ) -> Dict[str, Any]:
@@ -178,6 +202,10 @@ def add_node(
     Website->url, ASN->asn_str, CIDR->network, …). Pass `properties` to set or
     override any additional fields. Returns the created node incl. its id,
     which you need for add_relation and launch_enricher.
+
+    Note: the backend assigns node ids itself (Neo4j element ids, format
+    "4:<sketch-uuid>:<n>", MERGE on type+label+sketch); they are only stable
+    for the current graph, so re-read get_graph after enricher runs or rebuilds.
     """
     props: Dict[str, Any] = dict(properties or {})
     primary = PRIMARY_FIELDS.get(node_type)
@@ -189,6 +217,10 @@ def add_node(
             f"for it. Known types with implicit primary field: {sorted(PRIMARY_FIELDS)}."
         )
     payload: Dict[str, Any] = {
+        # GraphNode.id is a REQUIRED key in the upstream Pydantic model
+        # (Optional[str] without default) — omitting it 422s; null is valid.
+        # Neo4j assigns the real element id via MERGE/elementId() regardless.
+        "id": None,
         "nodeLabel": value,
         "nodeType": node_type,
         "nodeProperties": props,
@@ -196,8 +228,6 @@ def add_node(
         "x": x,
         "y": y,
     }
-    if node_id is not None:
-        payload["id"] = node_id
     return _get_client().post(f"/api/sketches/{sketch_id}/nodes/add", json=payload)
 
 
@@ -233,8 +263,10 @@ def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any
     data = _get_client().get(f"/api/sketches/{sketch_id}/graph")
     if not isinstance(data, dict):
         return _cap(data, MAX_GRAPH_NODES)
-    nodes = data.get("nodes") or []
-    edges = data.get("edges") or []
+    # Upstream sketch_service.get_graph returns {"nds": [...], "rls": [...]}
+    # (not nodes/edges); accept both spellings defensively.
+    nodes = data.get("nds") or data.get("nodes") or []
+    edges = data.get("rls") or data.get("edges") or []
     node_view = [
         _pick(n, ["id", "nodeLabel", "nodeType", "nodeProperties"] if include_properties else ["id", "nodeLabel", "nodeType"])
         for n in nodes
@@ -257,12 +289,20 @@ def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any
 def list_enrichers(category: Optional[str] = None) -> Dict[str, Any]:
     """List available enrichers: name, category, description, inputs/outputs.
 
-    Use the `name` for launch_enricher. Optional category filter.
+    Use the `name` for launch_enricher. The category filter is applied
+    case-insensitively (upstream categories are inconsistently cased, e.g.
+    "Ip" vs "IP"). Entries flagged `test_artifact` are dummy/transform
+    enrichers with no real OSINT data source.
     """
     client = _get_client()
-    params = {"category": category} if category else None
-    data = client.get("/api/enrichers", params=params)
+    data = client.get("/api/enrichers")
+    if category:
+        needle = category.casefold()
+        data = [x for x in data if isinstance(x, dict) and str(x.get("category", "")).casefold() == needle]
     items = [_pick(x, ["name", "category", "description", "inputs", "outputs", "required_params"]) for x in data]
+    for item in items:
+        if "dummy" in str(item.get("name", "")).lower():
+            item["test_artifact"] = True
     return _cap(items, 100)
 
 
@@ -280,7 +320,7 @@ def launch_enricher(
     HTTP fetches, breach APIs). The queried party may log the request source.
     Only run this when actively investigating and after considering
     operational security. Results are written into the sketch graph;
-    follow up with get_sketch_logs and get_graph.
+    follow up with get_scan_status(task id), get_sketch_logs and get_graph.
 
     enricher_name comes from list_enrichers; node_ids from add_node/get_graph;
     params are the enricher-specific parameters shown by list_enrichers.
@@ -308,7 +348,7 @@ def run_flow(
 
     Without flow_id this lists available flows (id, name, description) so you
     can pick one. With flow_id (+ node_ids) it launches the flow and returns
-    a task id; watch progress via get_sketch_logs.
+    a task id; watch progress via get_scan_status and get_sketch_logs.
     """
     client = _get_client()
     if not flow_id:
@@ -328,7 +368,10 @@ def run_flow(
 def get_sketch_logs(sketch_id: str, limit: int = 50) -> Dict[str, Any]:
     """Read recent enricher/flow log entries for a sketch (newest work first).
 
-    Use this after launch_enricher/run_flow to see progress, findings and errors.
+    Entries carry {id, created_at, type (INFO/WARNING/SUCCESS/FAILED/…),
+    payload (the log content, e.g. enricher findings)}. Long payloads are
+    truncated. Use this after launch_enricher/run_flow; for task state use
+    get_scan_status.
     """
     effective_limit = max(1, min(limit, 200))
     data = _get_client().get(
@@ -336,11 +379,32 @@ def get_sketch_logs(sketch_id: str, limit: int = 50) -> Dict[str, Any]:
     )
     if not isinstance(data, list):
         return _cap(data, effective_limit)
-    items = [
-        _pick(x, ["id", "created_at", "timestamp", "level", "event_type", "enricher_name", "message", "status"])
-        for x in data
-    ]
+    items = [_pick(x, ["id", "created_at", "type", "payload", "content"]) for x in data]
+    for item in items:
+        for key in ("payload", "content"):
+            if key in item:
+                item[key] = _truncate_any(item[key])
     return _cap(items, effective_limit)
+
+
+@mcp.tool()
+def get_scan_status(scan_id: Optional[str] = None, sketch_id: Optional[str] = None) -> Dict[str, Any]:
+    """Check enricher/flow task status (the scan record behind a launch).
+
+    Pass scan_id = the task id returned by launch_enricher/run_flow for one
+    task, or sketch_id to list all scans of a sketch (scan_id wins if both are
+    given). status transitions: PENDING -> RUNNING -> COMPLETED / FAILED.
+    Pair with get_sketch_logs for findings detail.
+    """
+    client = _get_client()
+    if scan_id:
+        data = client.get(f"/api/scans/{scan_id}")
+        return _pick(data, ["id", "sketch_id", "status"]) if isinstance(data, dict) else {"scan": data}
+    if sketch_id:
+        data = client.get(f"/api/scans/sketch/{sketch_id}")
+        items = [_pick(x, ["id", "sketch_id", "status"]) for x in data]
+        return _cap(items, 50)
+    raise FlowsintError("Pass scan_id (task id from launch_enricher/run_flow) or sketch_id.")
 
 
 def build_server() -> FastMCP:

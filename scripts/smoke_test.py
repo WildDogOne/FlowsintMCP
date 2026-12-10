@@ -32,6 +32,7 @@ EXPECTED_TOOLS = {
     "launch_enricher",
     "run_flow",
     "get_sketch_logs",
+    "get_scan_status",
 }
 
 

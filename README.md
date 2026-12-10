@@ -3,7 +3,7 @@
 MCP-Server für die OSINT-Plattform [Flowsint](https://github.com/flowsint/flowsint) —
 IOC-Anreicherung (IP → ASN/CIDR/Reverse-DNS, Domain → Subdomains/WHOIS,
 Email → Breaches) über eine schlanke, handgeschriebene Tool-Oberfläche
-(12 Tools statt 1:1-API-Kopie).
+(13 Tools statt 1:1-API-Kopie).
 
 Endpunkte und Payload-Formate sind gegen den Upstream-Quellcode verifiziert
 (`flowsint-api/app/api/routes/`, Graph-Typen in `flowsint-core`,
@@ -30,7 +30,7 @@ Konfiguration über Umgebungsvariablen:
 | Variable | Pflicht | Bedeutung |
 |---|---|---|
 | `FLOWSINT_BASE_URL` | nein (Default `http://localhost:5173`) | Browser-Proxy (nginx) empfohlen; direkte API wäre `http://127.0.0.1:5001` |
-| `FLOWSINT_USERNAME` | ja | Email des Flowsint-Accounts |
+| `FLOWSINT_USERNAME` | ja | **Register-E-Mail** des Flowsint-Accounts (API authentifiziert gegen `Profile.email` — ein Username ohne E-Mail scheitert mit „Incorrect email or password") |
 | `FLOWSINT_PASSWORD` | ja | Passwort dazu |
 | `FLOWSINT_TIMEOUT` | nein (30 s) | HTTP-Timeout; Enricher/Flow-Launch nutzt 120 s |
 
@@ -75,10 +75,12 @@ zusätzlich den echten Login.
 | `list_enrichers` | verfügbare Enricher inkl. Inputs/Outputs/Params |
 | `launch_enricher` | **teuer/OPSEC**: Enricher startet ausgehende Requests an Ziel-/Dritt-Infrastruktur |
 | `run_flow` | **teuer/OPSEC**: Flow (Enricher-Kette) starten; ohne `flow_id` werden Flows gelistet |
-| `get_sketch_logs` | Logs nach Enricher/Flow-Launch lesen |
+| `get_sketch_logs` | Logs nach Enricher/Flow-Launch lesen (Events mit `payload`-Inhalt) |
+| `get_scan_status` | Task-Status (`PENDING`/`RUNNING`/`COMPLETED`/`FAILED`) per Task-ID oder pro Sketch |
 
 Typischer Triage-Ablauf: `create_investigation` → `create_sketch` →
-`add_node` → `launch_enricher` → `get_sketch_logs` → `get_graph`.
+`add_node` → `launch_enricher` → `get_scan_status` → `get_sketch_logs` →
+`get_graph`.
 
 ## Registrierung beim Agent-Client
 
@@ -123,10 +125,18 @@ weggelassen werden — der Server lädt sie beim Start.
 }
 ```
 
-Hinweise zum Flowsint-Deployment: Im Standard-compose lauscht der
-Browser-Proxy (nginx) auf Port 5173 und routet nur `/api/` auf den
-API-Container; die API selbst ist an `127.0.0.1:5001` gebunden. nginx lässt
-standardmäßig nur `localhost` in der Host-Allowlist zu.
+Hinweise zum Flowsint-Deployment (im Live-Betrieb verifiziert):
+
+- Im Standard-compose lauscht der Browser-Proxy (nginx) auf Port 5173 und
+  routet nur `/api/` auf den API-Container; die API selbst ist an
+  `127.0.0.1:5001` gebunden.
+- nginx-Host-Allowlist (`flowsint-app/nginx.conf`, `map $http_host
+  $is_flowsint_host`) muss den verwendeten Hostnamen enthalten, sonst 403.
+- Agent-Sandboxes mit Egress-Proxy/Corporate-DNS: Zielfirewall/Split-DNS und
+  `HTTPS_PROXY` können Requests blockieren (502/ProxyError) — ggf. Hosts-Eintrag
+  oder Proxy-Allowlist nötig.
+- Neo4j hinter dem API-Reapp wirft sporadisch HTTP 500 (`defunct
+  connection`) — Request erneut versuchen.
 
 ## Sicherheit
 
