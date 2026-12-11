@@ -51,6 +51,7 @@ class MockFlowsint:
     def __init__(self) -> None:
         self.requests: List[Tuple[str, str, Any]] = []
         self.node_readback_fails = False
+        self.node_state = {"id": "n1", "nodeLabel": "x", "nodeType": "ip"}
         self.custom_type = {
             "id": "ct1", "name": "network_zone", "status": "draft", "category": "network_category",
             "color": "#3b82f6", "icon": "globe", "checksum": "abc123", "description": "net zone",
@@ -120,10 +121,19 @@ class MockFlowsint:
             # read-back guard endpoint (get_neighbors); 500 = node won't deserialize
             if self.node_readback_fails:
                 return httpx2.Response(500, json={"detail": "Failed to retrieve related nodes"}, request=request)
-            return resp({"nds": [{"id": "n1", "nodeLabel": "x", "nodeType": "ip"}], "rls": []})
+            return resp({"nds": [self.node_state], "rls": []})
         if path == "/api/sketches/sk1/relations/add":
             return resp({**body, "id": "e1"})
         if path == "/api/sketches/sk1/nodes/edit" and method == "PUT":
+            upd = body["updates"]
+            self.node_state = {
+                **self.node_state,
+                **{k: v for k, v in upd.items() if k != "nodeProperties"},
+                "nodeProperties": {
+                    **(self.node_state.get("nodeProperties") or {}),
+                    **(upd.get("nodeProperties") or {}),
+                },
+            }
             return resp({"status": "node updated", "node": {"id": body["nodeId"]}})
         if path == "/api/sketches/sk1/nodes" and method == "DELETE":
             return resp({"status": "nodes deleted", **body})
@@ -323,6 +333,41 @@ async def test_update_node_merges_updates(mock_server):
         sent = api.last_body_for("PUT", "/api/sketches/sk1/nodes/edit")
         assert sent == {"nodeId": "n1", "updates": {"nodeColor": "#e5484d", "nodeProperties": {"note": "confirmed 10.12 UTC"}}}
 
+        # vault bug 16: bare property keys must be routed under nodeProperties,
+        # never sent as junk top-level Neo4j props (silent no-op upstream)
+        await call(client, "update_node", {
+            "sketch_id": "sk1", "node_id": "n1",
+            "updates": {"note": "evidence 11.12 UTC", "asn": 123, "nodeColor": "#30a46c", "x": 1.5},
+        })
+        sent = api.last_body_for("PUT", "/api/sketches/sk1/nodes/edit")
+        assert sent == {"nodeId": "n1", "updates": {
+            "nodeColor": "#30a46c", "x": 1.5, "nodeProperties": {"note": "evidence 11.12 UTC", "asn": 123},
+        }}
+        # explicit nodeProperties wins over a bare key of the same name
+        await call(client, "update_node", {
+            "sketch_id": "sk1", "node_id": "n1",
+            "updates": {"note": "bare", "nodeProperties": {"note": "explicit"}},
+        })
+        sent = api.last_body_for("PUT", "/api/sketches/sk1/nodes/edit")
+        assert sent["updates"]["nodeProperties"] == {"note": "explicit"}
+
+        for key in ("id", "sketch_id", "deleted_at"):
+            with pytest.raises(ToolError, match="upstream-managed"):
+                await client.call_tool("update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {key: "x"}})
+
+        # label is the upstream alias for nodeLabel
+        await call(client, "update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {"label": "renamed"}})
+        sent = api.last_body_for("PUT", "/api/sketches/sk1/nodes/edit")
+        assert sent["updates"] == {"nodeLabel": "renamed"}
+        with pytest.raises(ToolError, match="not both"):
+            await client.call_tool("update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {"label": "a", "nodeLabel": "b"}})
+
+        # read-back guard: broken node read surfaces as warning, update stays sent
+        api.node_readback_fails = True
+        out = await call(client, "update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {"note": "x"}})
+        assert out["status"] == "node updated" and "read-back failed" in out["warning"]
+        api.node_readback_fails = False
+
         with pytest.raises(ToolError, match="must not be empty"):
             await client.call_tool("update_node", {"sketch_id": "sk1", "node_id": "n1", "updates": {}})
 
@@ -349,6 +394,11 @@ async def test_custom_type_tools(mock_server):
             await client.call_tool("create_custom_type", {"name": "x", "schema": {}, "category": "infrastructure_category"})
         with pytest.raises(ToolError, match="status must be"):
             await client.call_tool("create_custom_type", {"name": "x", "schema": {}, "status": "live"})
+        # vault: flat schema shapes are silently discarded upstream — reject client-side
+        with pytest.raises(ToolError, match="JSON Schema"):
+            await client.call_tool("create_custom_type", {"name": "x", "schema": {"field": {"type": "string"}}})
+        with pytest.raises(ToolError, match="JSON Schema"):
+            await client.call_tool("update_custom_type", {"custom_type_id": "ct1", "schema": {"field": {"type": "string"}}})
 
         updated = await call(client, "update_custom_type", {"custom_type_id": "ct1", "status": "published"})
         assert updated["status"] == "published"

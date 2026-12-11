@@ -103,7 +103,10 @@ Investigations and sketches both take their display field as `name`. Node
 types are canonical lowercase registry keys (`ip`, `domain`, … — see
 list_node_types), NOT the PascalCase enricher categories. Node
 ids are Neo4j element ids, only stable for the current graph — re-read
-get_graph after enricher runs. Annotate nodes via update_node (`note` with
+get_graph after enricher runs; deleted ids get REUSED by later writes, so
+after any node/type surgery diff node+edge counts and the anchor node
+(graph loss is silent — no FAILED log entries). Annotate nodes via
+update_node (`note` with
 evidence/timestamp, `nodeColor`, repaired `nodeProperties`). Custom types:
 never rename or delete a type while its nodes exist (Flowsint 1.2.14 has no
 referential check — affected sketches 500); use the create-migrate-delete
@@ -463,6 +466,24 @@ def list_custom_types(status: Optional[str] = None) -> Dict[str, Any]:
     return _cap([_custom_type_view(x) for x in data if isinstance(x, dict)], 100)
 
 
+def _check_schema_shape(schema: Any, where: str) -> None:
+    """Reject non-JSON-Schema shapes: upstream 1.2.14 only checks that the
+    body is JSON, a flat {"field": {...}} schema stores fine but is silently
+    discarded (required_fields ends up empty, validation still passes)."""
+    if (
+        not isinstance(schema, dict)
+        or schema.get("type") != "object"
+        or ("properties" not in schema and "required" not in schema)
+    ):
+        raise FlowsintError(
+            f"{where}: schema must be a JSON Schema object like "
+            '{"type": "object", "properties": {"field": {"type": "string"}}, '
+            f'"required": ["field"]}}. Flowsint 1.2.14 silently discards flat '
+            '{"field": {...} } shapes (required_fields ends up empty and '
+            "validate_custom_type passes anything) — verified live 11.12."
+        )
+
+
 @mcp.tool()
 def create_custom_type(
     name: str,
@@ -473,9 +494,11 @@ def create_custom_type(
 ) -> Dict[str, Any]:
     """Create a custom entity type from a JSON-Schema definition.
 
-    `schema` is a JSON Schema object (properties + required). Upstream
-    validates it on create and answers 400 if malformed, so no separate
-    dry-run endpoint is needed. Lands as `status="draft"`; a type is only
+    `schema` is a JSON Schema object (`{"type":"object","properties":{…},
+    "required":[…]}`) — the wrapper rejects flat `{"field":{…}}` shapes
+    because upstream 1.2.14 only checks JSON syntax and silently discards
+    them (required_fields ends up empty, validation passes anything).
+    Lands as `status="draft"`; a type is only
     usable via add_node once `published` (use update_custom_type).
     `category` MUST be one of: global, person, organization,
     contact_category, network_category, security_category, files_category,
@@ -496,6 +519,7 @@ def create_custom_type(
             f"Unknown category {category!r}. Valid: {CUSTOM_TYPE_CATEGORIES}. "
             "Anything else stores the type but hides it from /api/types."
         )
+    _check_schema_shape(schema, "create_custom_type")
     body: Dict[str, Any] = {
         "name": name,
         # upstream CustomTypeCreate uses alias "schema" for json_schema
@@ -574,6 +598,8 @@ def update_custom_type(
     """
     if status is not None and status not in ("draft", "published", "archived"):
         raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
+    if schema is not None:
+        _check_schema_shape(schema, "update_custom_type")
     if category is not None and category not in CUSTOM_TYPE_CATEGORIES:
         raise FlowsintError(
             f"Unknown category {category!r}. Valid: {CUSTOM_TYPE_CATEGORIES}."
@@ -706,6 +732,21 @@ def add_relation(
     )
 
 
+# GraphNode top-level fields (everything else in `updates` is a node
+# property and must be sent under nodeProperties — upstream flattens
+# updates and does `SET n += $props`, so a bare property key lands as a
+# junk top-level Neo4j property that nothing reads (silent no-op,
+# verified live 11.12.). nodeMetadata is top-level but excluded from
+# read-back comparison: flatten merges its dot-keys partially, so a
+# partial metadata update would false-alarm against the stored dict.)
+GRAPH_NODE_TOP_LEVEL_KEYS = {
+    "nodeLabel", "nodeType", "nodeColor", "nodeSize", "nodeIcon",
+    "nodeImage", "nodeFlag", "nodeShape", "nodeMetadata", "nodeProperties",
+    "x", "y",
+}
+GRAPH_NODE_PROTECTED_KEYS = {"id", "sketch_id", "created_at", "deleted_at"}
+
+
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
 def update_node(sketch_id: str, node_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
     """Update fields of an existing node (merge-semantics, not a replace).
@@ -714,19 +755,89 @@ def update_node(sketch_id: str, node_id: str, updates: Dict[str, Any]) -> Dict[s
     merged into the stored node — typical uses: `note` (evidence + UTC
     timestamp + verdict), `nodeColor` (hex like "#e5484d"), x/y position,
     or repairing `nodeProperties`/`nodeType` on nodes that break graph
-    deserialization (upstream-verified: updates={"nodeProperties":
-    {"name": "..."}}). Upstream flattens nested dicts and merges them, so
-    only the keys you send change. When changing `nodeType`, verify with
-    get_graph afterwards — an unknown type writes fine but breaks graph
-    deserialization.
+    deserialization. Bare property keys (note, name, asn, …) are routed
+    into `nodeProperties` for you — sending them raw upstream lands them
+    as unread junk top-level properties (silent no-op, fixed here).
+    Upstream merges flattened dot-keys, so only the nodeProperties keys
+    you send change (partial merge is fine). Display name is `nodeLabel`
+    (alias `label`). After the write the tool reads the node back and adds
+    a `warning` if values did not land or the node no longer deserializes.
+    When changing `nodeType`, verify with
+    get_graph afterwards — an unknown type writes fine but
+    breaks graph deserialization.
     """
     if not updates:
         raise FlowsintError("updates must not be empty — pass the fields to change.")
-    return _get_client().request(
+    if "label" in updates:
+        if "nodeLabel" in updates:
+            raise FlowsintError("pass either label or nodeLabel, not both — same field (display name).")
+        updates = {**{k: v for k, v in updates.items() if k != "label"}, "nodeLabel": updates["label"]}
+    top: Dict[str, Any] = {}
+    props: Dict[str, Any] = {}
+    for key, value in updates.items():
+        if key in GRAPH_NODE_PROTECTED_KEYS:
+            raise FlowsintError(
+                f"updates must not contain {key!r} — node identity and bookkeeping "
+                "fields (id, sketch_id, created_at, deleted_at) are upstream-managed."
+            )
+        if key in GRAPH_NODE_TOP_LEVEL_KEYS:
+            top[key] = value
+        else:
+            props[key] = value
+    explicit = top.get("nodeProperties")
+    if explicit is not None and not isinstance(explicit, dict):
+        raise FlowsintError(
+            "nodeProperties must be an object — pass the property keys to merge."
+        )
+    if props:
+        top["nodeProperties"] = {**props, **(explicit or {})}
+    client = _get_client()
+    result = client.request(
         "PUT",
         f"/api/sketches/{sketch_id}/nodes/edit",
-        json={"nodeId": node_id, "updates": updates},
+        json={"nodeId": node_id, "updates": top},
     )
+    # Read-back guard (vault 11.12.): upstream updates can silently no-op or
+    # break node deserialization while returning "node updated" — verify the
+    # sent values actually landed and warn otherwise.
+    warning = None
+    try:
+        rb = client.get(f"/api/sketches/{sketch_id}/nodes/{node_id}")
+        nodes = rb.get("nds") if isinstance(rb, dict) else None
+        node = next(
+            (n for n in (nodes or []) if isinstance(n, dict) and n.get("id") == node_id),
+            None,
+        )
+        if node is None:
+            warning = (
+                f"Update reported success but node {node_id!r} was not found on "
+                "read-back — check get_graph; the sketch may not deserialize."
+            )
+        else:
+            rb_props = node.get("nodeProperties") or {}
+            mismatched = [
+                k for k, v in top.items()
+                if k not in ("nodeProperties", "nodeMetadata") and node.get(k) != v
+            ] + [
+                f"nodeProperties.{k}"
+                for k, v in (top.get("nodeProperties") or {}).items()
+                if rb_props.get(k) != v
+            ]
+            if mismatched:
+                warning = (
+                    f"Update reported success but these fields did NOT land: "
+                    f"{mismatched}. Upstream merge semantics are quirky — re-check "
+                    "with get_graph(include_properties=true)."
+                )
+    except FlowsintError as exc:  # covers API errors AND timeouts/transport failures
+        warning = (
+            f"Update sent but read-back failed ({exc}) — the node may no longer "
+            "deserialize (broken nodeType/nodeProperties); check get_graph and "
+            "repair via update_node or delete_nodes."
+        )
+    if warning and isinstance(result, dict):
+        result["warning"] = warning
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
