@@ -104,7 +104,10 @@ types are canonical lowercase registry keys (`ip`, `domain`, … — see
 list_node_types), NOT the PascalCase enricher categories. Node
 ids are Neo4j element ids, only stable for the current graph — re-read
 get_graph after enricher runs. Annotate nodes via update_node (`note` with
-evidence/timestamp, `nodeColor`, repaired `nodeProperties`). Scan status
+evidence/timestamp, `nodeColor`, repaired `nodeProperties`). Custom types:
+never rename or delete a type while its nodes exist (Flowsint 1.2.14 has no
+referential check — affected sketches 500); use the create-migrate-delete
+recipe. Scan status
 COMPLETED does not imply enricher success — check get_sketch_logs for FAILED events.
 """
 
@@ -479,9 +482,12 @@ def create_custom_type(
     financial_category, leak_category, crypto_category,
     custom_types_category — any other value stores fine but hides the type
     from /api/types forever (upstream does not validate it; verified
-    live). color/icon cannot be set here (upstream create drops them) —
-    set them via update_custom_type. After publishing, call
-    list_node_types(refresh=true) to pick it up.
+    live). Use a single-word PascalCase name (`FirewallRule`): upstream
+    1.2.14 silently strips whitespace from type names on save, so spaced
+    names become hidden renames later (see update_custom_type). color/icon
+    cannot be set here (upstream create drops them) — set them via
+    update_custom_type. After publishing, call list_node_types(refresh=true)
+    to pick it up.
     """
     if status not in ("draft", "published", "archived"):
         raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
@@ -502,6 +508,44 @@ def create_custom_type(
     return _custom_type_view(_get_client().post("/api/custom-types", json=body))
 
 
+def _custom_type_usage(name: str) -> List[Dict[str, Any]]:
+    """Sketches holding nodes of this custom type (name -> nodeType string,
+    matched case-insensitively like upstream's type resolution).
+
+    Tolerates sketches whose /graph already 500s (the exact broken state
+    this scan describes) — they are reported via graph_error instead of
+    killing the guard message. A malformed sketches list yields an
+    explicit unknown entry so callers fail closed, never a false clean
+    bill. Result is capped; `usage_total`-style counts stay in messages.
+    """
+    needle = name.strip().lower()
+    sketches = _get_client().get("/api/sketches")
+    if not isinstance(sketches, list):
+        return [{"sketch_scan": "unknown — unexpected /api/sketches response"}]
+    hits: List[Dict[str, Any]] = []
+    for s in sketches:
+        sid = s.get("id") if isinstance(s, dict) else None
+        if not sid:
+            continue
+        try:
+            data = _get_client().get(f"/api/sketches/{sid}/graph")
+        except FlowsintAPIError as exc:
+            hits.append({"sketch_id": sid, "graph_error": f"/graph currently fails ({exc})"})
+            continue
+        nodes = (data.get("nds") or data.get("nodes") or []) if isinstance(data, dict) else []
+        count = sum(
+            1 for n in nodes
+            if isinstance(n, dict) and str(n.get("nodeType", "")).strip().lower() == needle
+        )
+        if count:
+            hits.append({
+                "sketch_id": sid,
+                "sketch": s.get("title") or s.get("name"),
+                "nodes_of_type": count,
+            })
+    return hits[:10]
+
+
 @mcp.tool()
 def update_custom_type(
     custom_type_id: str,
@@ -519,12 +563,61 @@ def update_custom_type(
     add_node, and fix `category` (must be one of CUSTOM_TYPE_CATEGORIES —
     a wrong category is the known way types vanish from /api/types).
     After publishing/repairing, list_node_types(refresh=true).
+
+    RENAMES ARE BLOCKED (Flowsint 1.2.14 bug): node types resolve by
+    name string only, no referential check — renaming orphans every
+    existing node of the type and every affected sketch then 500s on
+    get_graph. To rename, use the safe recipe: create_custom_type under
+    the new name -> migrate nodes via update_node/PUT nodes/edit ->
+    delete_custom_type the old one once empty. Type names must be a
+    single word (upstream strips whitespace on save — a hidden rename).
     """
     if status is not None and status not in ("draft", "published", "archived"):
         raise FlowsintError(f"status must be draft|published|archived, got {status!r}.")
     if category is not None and category not in CUSTOM_TYPE_CATEGORIES:
         raise FlowsintError(
             f"Unknown category {category!r}. Valid: {CUSTOM_TYPE_CATEGORIES}."
+        )
+    current = _get_client().get(f"/api/custom-types/{custom_type_id}")
+    current_name = str(current.get("name", "")) if isinstance(current, dict) else ""
+    warning = None
+    if name is not None:
+        if any(c.isspace() for c in name):
+            raise FlowsintError(
+                f"Type name {name!r} contains whitespace. Flowsint 1.2.14 strips "
+                "whitespace from type names on save (hidden rename) — use a "
+                "single-word name like 'FirewallRule'."
+            )
+        if name.strip().lower() != current_name.strip().lower():
+            usage = _custom_type_usage(current_name)
+            raise FlowsintError(
+                f"Renaming custom type {current_name!r} -> {name!r} is blocked: "
+                "Flowsint 1.2.14 resolves node types by name string only, with "
+                "no referential check — a rename orphans every existing node of "
+                "the type and each affected sketch answers HTTP 500 on get_graph. "
+                f"Blast radius: {usage if usage else 'no nodes of this type found in current sketches'}. "
+                "Safe rename recipe: create_custom_type under the new name -> "
+                "publish it (update_custom_type status='published') -> migrate "
+                "nodes via update_node (PUT nodes/edit, also rewrite "
+                "nodeProperties to the new schema) -> delete_custom_type the "
+                "old one once it has no nodes left."
+            )
+        if name != current_name:
+            warning = (
+                f"Sent name {name!r} differs from stored {current_name!r} only by "
+                "case; upstream lowercases for resolution, verify with "
+                "list_node_types(refresh=true)."
+            )
+    elif any(c.isspace() for c in current_name):
+        warning = (
+            f"Stored type name {current_name!r} contains whitespace: Flowsint "
+            "1.2.14 strips whitespace on EVERY save — this fields-only update is "
+            "itself a hidden rename and will orphan existing nodes (affected "
+            "sketches 500 on get_graph). Safe path: delete/migrate the type's "
+            "nodes first (delete_nodes), then fix via the rename recipe "
+            "(new single-word type + nodes/edit migration), or accept the "
+            "rebuild. Blast radius of the implicit rename: "
+            f"{_custom_type_usage(current_name)}."
         )
     body: Dict[str, Any] = {}
     if name is not None:
@@ -543,19 +636,36 @@ def update_custom_type(
         body["icon"] = icon
     if not body:
         raise FlowsintError("pass at least one field to change.")
-    return _custom_type_view(
+    result = _custom_type_view(
         _get_client().request("PUT", f"/api/custom-types/{custom_type_id}", json=body)
     )
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
 def delete_custom_type(custom_type_id: str) -> Dict[str, Any]:
     """DESTRUCTIVE: delete a custom entity type (upstream hard delete, 204).
 
-    custom_type_id comes from list_custom_types. Nodes already stored with
-    that type stop deserializing — archive (update_custom_type
-    status="archived") or migrate nodes before deleting.
+    Blocked while nodes of the type exist: Flowsint 1.2.14 deletes without
+    any referential check, and every sketch holding such nodes then 500s
+    on get_graph (unresolvable nodes). The guard reports the blast radius
+    (sketch ids + node counts). Safe order: delete_nodes those nodes (or
+    migrate them via update_node) -> then delete the type; or keep it
+    with update_custom_type status="archived".
     """
+    current = _get_client().get(f"/api/custom-types/{custom_type_id}")
+    current_name = str(current.get("name", "")) if isinstance(current, dict) else ""
+    usage = _custom_type_usage(current_name)
+    if usage:
+        raise FlowsintError(
+            f"Custom type {current_name!r} is in use — delete blocked "
+            f"(Flowsint 1.2.14 has no referential check; deleting it 500s every "
+            f"affected sketch's /graph). Blast radius: {usage}. Delete or "
+            "migrate those nodes first (delete_nodes / update_node), or "
+            "archive instead (update_custom_type status='archived')."
+        )
     _get_client().request("DELETE", f"/api/custom-types/{custom_type_id}")
     return {"status": "custom type deleted", "custom_type_id": custom_type_id}
 

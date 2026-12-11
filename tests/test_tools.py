@@ -104,6 +104,8 @@ class MockFlowsint:
         if path == "/api/custom-types" and method == "POST":
             assert "schema" in body  # upstream alias for json_schema
             return resp({**self.custom_type, "name": body["name"], "status": body["status"], "category": body["category"]})
+        if path == "/api/custom-types/ct1" and method == "GET":
+            return resp(self.custom_type)
         if path == "/api/custom-types/ct1" and method == "PUT":
             return resp({**self.custom_type, **body})
         if path == "/api/custom-types/ct1" and method == "DELETE":
@@ -363,6 +365,43 @@ async def test_custom_type_tools(mock_server):
         out = await call(client, "delete_custom_type", {"custom_type_id": "ct1"})
         assert out == {"status": "custom type deleted", "custom_type_id": "ct1"}
         assert api.last_body_for("DELETE", "/api/custom-types/ct1") is None  # no body
+
+
+async def test_custom_type_rename_and_delete_guards(mock_server):
+    server, api = mock_server
+    async with Client(server) as client:
+        # rename blocked with verbose Flowsint 1.2.14 explanation + recipe
+        with pytest.raises(ToolError) as exc:
+            await client.call_tool("update_custom_type", {"custom_type_id": "ct1", "name": "NetZone"})
+        msg = str(exc.value)
+        assert "1.2.14" in msg and "orphans" in msg and "network_zone" in msg and "Safe rename recipe" in msg
+
+        # whitespace in a requested name never reaches upstream
+        with pytest.raises(ToolError, match="whitespace"):
+            await client.call_tool("update_custom_type", {"custom_type_id": "ct1", "name": "Net Zone"})
+
+        # same name (case-insensitive) is a harmless no-op
+        out = await call(client, "update_custom_type", {"custom_type_id": "ct1", "name": "network_zone", "color": "#ffffff"})
+        assert out["color"] == "#ffffff"
+        # case-only difference passes but warns
+        out = await call(client, "update_custom_type", {"custom_type_id": "ct1", "name": "Network_Zone", "color": "#eeeeee"})
+        assert "warning" in out and "case" in out["warning"]
+
+        # stored name with whitespace: fields-only edit warns (hidden rename)
+        api.custom_type = {**api.custom_type, "name": "Firewall Rule"}
+        out = await call(client, "update_custom_type", {"custom_type_id": "ct1", "color": "#000000"})
+        assert "warning" in out and "hidden rename" in out["warning"] and "Firewall Rule" in out["warning"]
+
+        # delete blocked while in use, with blast radius (mock graph has one Ip node)
+        api.custom_type = {**api.custom_type, "name": "Ip"}
+        with pytest.raises(ToolError, match="in use") as exc:
+            await client.call_tool("delete_custom_type", {"custom_type_id": "ct1"})
+        assert "sk1" in str(exc.value) and "nodes_of_type" in str(exc.value)
+
+        # unused type deletes fine
+        api.custom_type = {**api.custom_type, "name": "UnusedType"}
+        out = await call(client, "delete_custom_type", {"custom_type_id": "ct1"})
+        assert out == {"status": "custom type deleted", "custom_type_id": "ct1"}
 
 
 async def test_delete_investigation_and_sketch_handle_204(mock_server):
