@@ -79,7 +79,7 @@ zusätzlich den echten Login.
 | `add_relation` | Knoten verbinden (one-way/two-way, Label) |
 | `update_node` | Node-Felder merge-update (`note`, `nodeColor`, Position, `nodeProperties`-Reparatur) — nackte Property-Keys werden automatisch unter `nodeProperties` geroutet (upstream sonst Silent no-op), Read-back-Guard meldet nicht-angelandete Werte |
 | `delete_nodes` / `delete_relations` | **destruktiv**: Nodes/Edges löschen (Element-IDs aus `get_graph`, Soft-Delete) — z. B. Duplikate aufräumen |
-| `get_graph` | Graph kompakt lesen (Nodes/Edges inkl. `nodeColor`, getrimmt; `include_properties` für Vollständigkeit) |
+| `get_graph` | Graph kompakt lesen (Nodes/Edges inkl. `nodeColor`); **gepaged statt hart gekappt**: `limit`/`offset` (Nodes) und `edge_limit`/`edge_offset` (Edges), `next_offset`/`next_edge_offset` zeigen den nächsten Aufruf; Filter `node_type`, `label_contains`, `node_ids` (gefilterte Edges = nur die der Treffer; `total_nodes`/`total_edges` = ungefiltert); `include_properties` für Vollständigkeit — gezielter Einzelnode-Les (`node_ids` + `include_properties`) auch in großen Sketches |
 | `list_enrichers` | verfügbare Enricher inkl. Inputs/Outputs/Params |
 | `launch_enricher` | **teuer/OPSEC**: Enricher startet ausgehende Requests an Ziel-/Dritt-Infrastruktur |
 | `run_flow` | **teuer/OPSEC**: Flow (Enricher-Kette) starten; ohne `flow_id` werden Flows gelistet |

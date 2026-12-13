@@ -15,7 +15,7 @@ FLOWSINT_USERNAME / FLOWSINT_PASSWORD (see .env.example).
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -85,6 +85,10 @@ LAUNCH_TIMEOUT = 120.0
 
 MAX_GRAPH_NODES = 150
 MAX_GRAPH_EDGES = 400
+# Ceiling for an explicit get_graph page size: keeps one call from dumping a
+# whole large graph into agent context. Paging (offset/next_offset) always
+# reaches the rest, so nothing stays unreachable because of it.
+GRAPH_PAGE_MAX = 1000
 MAX_TEXT = 400  # truncation for free-text fields in list views
 
 INSTRUCTIONS = """\
@@ -112,6 +116,10 @@ never rename or delete a type while its nodes exist (Flowsint 1.2.14 has no
 referential check — affected sketches 500); use the create-migrate-delete
 recipe. Scan status
 COMPLETED does not imply enricher success — check get_sketch_logs for FAILED events.
+Node/edge lists are compacted AND paged: `count` is the real size, `truncated`
+plus `next_offset`/`next_edge_offset` say how to fetch the rest (get_graph
+`offset`/`limit`), and `node_type`/`label_contains`/`node_ids` narrow a large
+graph down to the nodes you need instead of paging through all of it.
 """
 
 
@@ -866,15 +874,77 @@ def delete_relations(sketch_id: str, relation_ids: List[str]) -> Dict[str, Any]:
     return _get_client().request("DELETE", f"/api/sketches/{sketch_id}/relationships", json={"relationshipIds": relation_ids})
 
 
+def _graph_window(
+    items: List[Dict[str, Any]],
+    *,
+    offset: int,
+    limit: Optional[int],
+    default_limit: int,
+    name: str,
+) -> Tuple[List[Dict[str, Any]], Optional[int], Optional[str]]:
+    """Page a node/edge list: returns (page, next_offset, warning).
+
+    `next_offset` is None on the last page — the caller then knows the list it
+    holds is complete. Oversized limits are clamped and REPORTED (never
+    silently), so the compacted-list contract stays honest.
+    """
+    if offset < 0:
+        raise FlowsintError(f"{name}: offset must be >= 0, got {offset}.")
+    if limit is not None and limit < 1:
+        raise FlowsintError(
+            f"{name}: limit must be >= 1 (omit it for the default {default_limit}), got {limit}."
+        )
+    effective = default_limit if limit is None else limit
+    warning: Optional[str] = None
+    if effective > GRAPH_PAGE_MAX:
+        warning = (
+            f"{name}: limit {effective} clamped to the page ceiling {GRAPH_PAGE_MAX}; "
+            f"continue with offset={offset + GRAPH_PAGE_MAX} to get the rest."
+        )
+        effective = GRAPH_PAGE_MAX
+    page = items[offset:offset + effective]
+    if warning is None and items and offset >= len(items):
+        warning = f"{name}: offset {offset} is past the last of {len(items)} items — empty page."
+    nxt = offset + len(page)
+    return page, (nxt if nxt < len(items) else None), warning
+
+
 @mcp.tool()
-def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any]:
+def get_graph(
+    sketch_id: str,
+    include_properties: bool = False,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    edge_limit: Optional[int] = None,
+    edge_offset: int = 0,
+    node_type: Optional[str] = None,
+    label_contains: Optional[str] = None,
+    node_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Read a sketch graph in compact form: nodes (id/label/type/color) and
     edges (id/source/target/label). `nodeColor` appears when set via
     update_node, so color schemes are verifiable through MCP. Set
     include_properties=true for full node data (properties, size/icon/shape,
     position).
 
-    Large graphs are truncated; `count` shows the real size.
+    Nothing is silently dropped — graphs are PAGED. `node_count`/`edge_count`
+    are the real (post-filter) totals, `nodes_truncated`/`edges_truncated`
+    say the page is not the end, and `next_offset`/`next_edge_offset` give the
+    offset to call again with (None = you have everything). Page sizes: 150
+    nodes / 400 edges by default, raise them with `limit`/`edge_limit`
+    (ceiling 1000 — larger requests are clamped and reported in `warning`);
+    `offset`/`edge_offset` skip items.
+
+    Filters narrow the NODE set before paging: `node_type` (exact,
+    case-insensitive — "ip" matches the stored "Ip"), `label_contains`
+    (case-insensitive substring of nodeLabel), `node_ids` (element ids). With
+    any filter active, edges are scoped to those touching a matching node and
+    the unfiltered graph size is reported as `total_nodes`/`total_edges`.
+    To inspect one specific node of a large sketch (its nodeIcon, nodeColor,
+    note, nodeProperties), use `node_ids=[...]` with `include_properties=true`
+    — paging alone would make recently created nodes unreachable. A blank
+    `node_type`/`label_contains` means "no filter"; an empty `node_ids` list
+    is rejected rather than silently returning everything.
     """
     data = _get_client().get(f"/api/sketches/{sketch_id}/graph")
     if not isinstance(data, dict):
@@ -896,14 +966,60 @@ def get_graph(sketch_id: str, include_properties: bool = False) -> Dict[str, Any
         for n in nodes
     ]
     edge_view = [_pick(e, ["id", "source", "target", "label"]) for e in edges]
-    return {
+
+    total_nodes, total_edges = len(node_view), len(edge_view)
+    applied: Dict[str, Any] = {}
+    if node_ids is not None:
+        if not node_ids:
+            raise FlowsintError(
+                "node_ids is empty — omit it to read the whole graph, or pass ids from get_graph."
+            )
+        wanted = {str(i) for i in node_ids}
+        node_view = [n for n in node_view if str(n.get("id")) in wanted]
+        applied["node_ids"] = len(wanted)
+    if node_type and node_type.strip():
+        needle = node_type.strip().casefold()
+        node_view = [
+            n for n in node_view if str(n.get("nodeType", "")).strip().casefold() == needle
+        ]
+        applied["node_type"] = node_type
+    if label_contains and label_contains.strip():
+        needle = label_contains.strip().casefold()
+        node_view = [n for n in node_view if needle in str(n.get("nodeLabel", "")).casefold()]
+        applied["label_contains"] = label_contains
+    if applied:
+        matched = {str(n.get("id")) for n in node_view}
+        edge_view = [
+            e for e in edge_view
+            if str(e.get("source")) in matched or str(e.get("target")) in matched
+        ]
+
+    node_page, next_offset, warn_nodes = _graph_window(
+        node_view, offset=offset, limit=limit, default_limit=MAX_GRAPH_NODES, name="nodes"
+    )
+    edge_page, next_edge_offset, warn_edges = _graph_window(
+        edge_view, offset=edge_offset, limit=edge_limit, default_limit=MAX_GRAPH_EDGES, name="edges"
+    )
+    out: Dict[str, Any] = {
         "node_count": len(node_view),
         "edge_count": len(edge_view),
-        "nodes_truncated": len(node_view) > MAX_GRAPH_NODES,
-        "edges_truncated": len(edge_view) > MAX_GRAPH_EDGES,
-        "nodes": node_view[:MAX_GRAPH_NODES],
-        "edges": edge_view[:MAX_GRAPH_EDGES],
+        "nodes_truncated": next_offset is not None,
+        "edges_truncated": next_edge_offset is not None,
+        "offset": offset,
+        "next_offset": next_offset,
+        "edge_offset": edge_offset,
+        "next_edge_offset": next_edge_offset,
+        "nodes": node_page,
+        "edges": edge_page,
     }
+    if applied:
+        out["filters"] = applied
+        out["total_nodes"] = total_nodes
+        out["total_edges"] = total_edges
+    warnings = [w for w in (warn_nodes, warn_edges) if w]
+    if warnings:
+        out["warning"] = "; ".join(warnings)
+    return out
 
 
 # -- enrichers / flows ---------------------------------------------------------

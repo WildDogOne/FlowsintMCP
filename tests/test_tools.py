@@ -52,6 +52,14 @@ class MockFlowsint:
         self.requests: List[Tuple[str, str, Any]] = []
         self.node_readback_fails = False
         self.node_state = {"id": "n1", "nodeLabel": "x", "nodeType": "ip"}
+        # /graph payload — tests overwrite these to simulate large sketches.
+        self.graph_nodes: List[Dict[str, Any]] = [
+            {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeColor": "#f76808", "nodeProperties": {"address": "1.2.3.4", "isp": "x"}, "x": 1, "y": 2},
+            {"id": "n2", "nodeLabel": "AS15169", "nodeType": "ASN", "nodeProperties": {"asn_str": "AS15169"}},
+        ]
+        self.graph_edges: List[Dict[str, Any]] = [
+            {"id": "e1", "source": "n1", "target": "n2", "label": "BELONGS_TO", "weight": 1},
+        ]
         self.custom_type = {
             "id": "ct1", "name": "network_zone", "status": "draft", "category": "network_category",
             "color": "#3b82f6", "icon": "globe", "checksum": "abc123", "description": "net zone",
@@ -142,11 +150,8 @@ class MockFlowsint:
         if path == "/api/sketches/sk1/graph":
             return resp({
                 # upstream get_graph returns {"nds": ..., "rls": ...}
-                "nds": [
-                    {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeColor": "#f76808", "nodeProperties": {"address": "1.2.3.4", "isp": "x"}, "x": 1, "y": 2},
-                    {"id": "n2", "nodeLabel": "AS15169", "nodeType": "ASN", "nodeProperties": {"asn_str": "AS15169"}},
-                ],
-                "rls": [{"id": "e1", "source": "n1", "target": "n2", "label": "BELONGS_TO", "weight": 1}],
+                "nds": self.graph_nodes,
+                "rls": self.graph_edges,
             })
         if path == "/api/enrichers":
             return resp([
@@ -488,12 +493,134 @@ async def test_get_graph_compact(mock_server):
     async with Client(server) as client:
         g = await call(client, "get_graph", {"sketch_id": "sk1"})
         assert g["node_count"] == 2 and g["edge_count"] == 1
+        # response shape stays backwards compatible for existing consumers
+        assert {"node_count", "edge_count", "nodes_truncated", "edges_truncated", "nodes", "edges"} <= set(g)
+        assert g["nodes_truncated"] is False and g["edges_truncated"] is False
         # nodeColor visible in the compact view (bug 12), absent when unset
         assert g["nodes"][0] == {"id": "n1", "nodeLabel": "1.2.3.4", "nodeType": "Ip", "nodeColor": "#f76808"}
         assert "nodeColor" not in g["nodes"][1]
         g = await call(client, "get_graph", {"sketch_id": "sk1", "include_properties": True})
         assert g["nodes"][0]["nodeProperties"] == {"address": "1.2.3.4", "isp": "x"}
         assert g["nodes"][0]["nodeColor"] == "#f76808" and g["nodes"][0]["x"] == 1
+
+
+def big_graph(node_total: int = 269, edge_total: int = 500) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """A large sketch like the live 269-node one: three node types, the last
+    nodes (highest element ids) being the enricher/UI output that used to be
+    unreachable behind the hard cap."""
+    nodes = [
+        {
+            "id": f"n{i}",
+            "nodeLabel": f"10.0.{i // 256}.{i % 256}" if i % 3 == 0 else f"method-{i}",
+            "nodeType": ("Ip", "MfaMethod", "domain")[i % 3],
+            "nodeIcon": f"icon-{i}",
+            "nodeProperties": {"address": f"10.0.{i // 256}.{i % 256}"},
+        }
+        for i in range(node_total)
+    ]
+    edges = [
+        {"id": f"e{i}", "source": f"n{i}", "target": f"n{(i + 1) % node_total}", "label": "CONNECTED"}
+        for i in range(edge_total)
+    ]
+    return nodes, edges
+
+
+async def test_get_graph_pages_through_large_graph(mock_server):
+    """The truncation gap: a 269-node sketch must be fully readable via offset paging."""
+    server, api = mock_server
+    api.graph_nodes, api.graph_edges = big_graph()
+    async with Client(server) as client:
+        first = await call(client, "get_graph", {"sketch_id": "sk1"})
+        assert first["node_count"] == 269 and first["nodes_truncated"] is True
+        assert len(first["nodes"]) == 150 and first["offset"] == 0 and first["next_offset"] == 150
+
+        rest = await call(client, "get_graph", {"sketch_id": "sk1", "offset": first["next_offset"]})
+        assert len(rest["nodes"]) == 119 and rest["nodes_truncated"] is False
+        assert rest["next_offset"] is None
+        # the tail (recently created nodes) is reachable, and no node is lost or doubled
+        seen = [n["id"] for n in first["nodes"] + rest["nodes"]]
+        assert seen == [f"n{i}" for i in range(269)]
+
+        # bigger pages, and the ceiling is honest rather than silent
+        big = await call(client, "get_graph", {"sketch_id": "sk1", "limit": 300})
+        assert len(big["nodes"]) == 269 and big["nodes_truncated"] is False and "warning" not in big
+        clamped = await call(client, "get_graph", {"sketch_id": "sk1", "limit": 5000})
+        assert len(clamped["nodes"]) == 269 and "clamped" in clamped["warning"]
+
+        # edges page on their own axis (default 400 of 500)
+        assert first["edge_count"] == 500 and first["edges_truncated"] is True
+        assert len(first["edges"]) == 400 and first["next_edge_offset"] == 400
+        tails = await call(client, "get_graph", {"sketch_id": "sk1", "edge_offset": 400})
+        assert len(tails["edges"]) == 100 and tails["edges_truncated"] is False
+        assert [e["id"] for e in first["edges"] + tails["edges"]] == [f"e{i}" for i in range(500)]
+
+        # an offset past the end says so instead of looking like an empty sketch
+        gone = await call(client, "get_graph", {"sketch_id": "sk1", "offset": 900})
+        assert gone["nodes"] == [] and gone["nodes_truncated"] is False and "past the last" in gone["warning"]
+
+
+async def test_get_graph_filters(mock_server):
+    """Targeted subsets: type/label/id filters, edges scoped to the matches."""
+    server, api = mock_server
+    api.graph_nodes, api.graph_edges = big_graph()
+    async with Client(server) as client:
+        # node_type matches the stored PascalCase type case-insensitively
+        g = await call(client, "get_graph", {"sketch_id": "sk1", "node_type": "mfamethod"})
+        assert g["total_nodes"] == 269 and g["filters"] == {"node_type": "mfamethod"}
+        assert {n["nodeType"] for n in g["nodes"]} == {"MfaMethod"}
+        assert g["node_count"] == len([n for n in api.graph_nodes if n["nodeType"] == "MfaMethod"])
+        # edges are scoped to the matched nodes only
+        matched = {n["id"] for n in g["nodes"]}
+        assert g["edges"] and all(e["source"] in matched or e["target"] in matched for e in g["edges"])
+
+        # label substring, also case-insensitive
+        g = await call(client, "get_graph", {"sketch_id": "sk1", "label_contains": "METHOD-7"})
+        expected = [n["id"] for n in api.graph_nodes if "method-7" in n["nodeLabel"].casefold()]
+        assert expected and g["node_count"] == len(expected)
+        assert [n["id"] for n in g["nodes"]] == expected
+
+        # targeted fetch: read one node's stored nodeIcon out of a 269-node sketch
+        g = await call(client, "get_graph", {
+            "sketch_id": "sk1", "node_ids": ["n268"], "include_properties": True,
+        })
+        assert g["node_count"] == 1 and g["nodes"][0]["id"] == "n268"
+        assert g["nodes"][0]["nodeIcon"] == "icon-268"
+        assert g["nodes"][0]["nodeProperties"] == {"address": "10.0.1.12"}
+
+        # filters combine with paging
+        ips = [n["id"] for n in api.graph_nodes if n["nodeType"] == "Ip"]
+        g = await call(client, "get_graph", {"sketch_id": "sk1", "node_type": "Ip", "limit": 10, "offset": 10})
+        assert g["node_count"] == len(ips) and len(g["nodes"]) == 10
+        assert [n["id"] for n in g["nodes"]] == ips[10:20]
+        assert g["next_offset"] == 20 and g["nodes_truncated"] is True
+
+        # a filter that matches nothing is reported as such, with the real totals
+        g = await call(client, "get_graph", {"sketch_id": "sk1", "node_type": "Nonexistent"})
+        assert g["node_count"] == 0 and g["nodes"] == [] and g["total_nodes"] == 269
+
+
+async def test_get_graph_rejects_bad_paging_args(mock_server):
+    server, _ = mock_server
+    async with Client(server) as client:
+        for args in ({"offset": -1}, {"edge_offset": -5}, {"limit": 0}, {"edge_limit": -3}):
+            with pytest.raises(ToolError, match="must be"):
+                await client.call_tool("get_graph", {"sketch_id": "sk1", **args})
+        # an empty id list must not silently mean "the whole graph"
+        with pytest.raises(ToolError, match="node_ids is empty"):
+            await client.call_tool("get_graph", {"sketch_id": "sk1", "node_ids": []})
+
+
+async def test_get_graph_blank_filters_are_no_filter(mock_server):
+    server, api = mock_server
+    api.graph_nodes, api.graph_edges = big_graph(node_total=5, edge_total=4)
+    async with Client(server) as client:
+        # blank type/substring filters are ignored, not treated as match-everything
+        for args in ({"node_type": "  "}, {"label_contains": ""}, {"node_type": ""}):
+            g = await call(client, "get_graph", {"sketch_id": "sk1", **args})
+            assert g["node_count"] == 5 and "filters" not in g
+        # a real filter echoes what it applied
+        g = await call(client, "get_graph", {"sketch_id": "sk1", "node_type": "MfaMethod"})
+        assert g["filters"] == {"node_type": "MfaMethod"} and g["total_nodes"] == 5
 
 
 async def test_launch_enricher_and_run_flow(mock_server):
